@@ -700,6 +700,9 @@ config IPOD_TOUCH_USB
     bool
     select USB
 
+config IPHONE_5S
+    bool
+
 config IPAD1
     bool
     select IPOD_TOUCH_2G

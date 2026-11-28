@@ -333,6 +333,30 @@ static void aarch64_a72_initfn(Object *obj)
     define_cortex_a72_a57_a53_cp_reginfo(cpu);
 }
 
+/*
+ * Apple Cyclone (A7, S5L8960X, iPhone 5s): an ARMv8.0-A core with AArch32.
+ * Initial functional model, built the way apple-swift was built from the
+ * A15: start from a stock core and change what the stock kernel checks.
+ * - MIDR: Apple's implementer code is 0x61. The part number and revision
+ *   below are PLACEHOLDERS to be read from the real kernel/device tree.
+ * - Cyclone supports 16K translation granules (iOS on A7 uses 16K pages);
+ *   the A72 seed does not advertise them, so TGRAN16 is turned on here.
+ * - No EL2/EL3: Apple's firmware runs at EL1 and the kernel's EL0 and EL1.
+ * - Apple-specific system registers (S3_x_c15_cy_z) are supplied by the
+ *   S5L8960 machine as the firmware's use of them is qualified.
+ */
+static void apple_cyclone_initfn(Object *obj)
+{
+    ARMCPU *cpu = ARM_CPU(obj);
+
+    aarch64_a72_initfn(obj);
+    cpu->dtb_compatible = "apple,cyclone";
+    cpu->midr = 0x611f0010;                     /* placeholder part/rev */
+    unset_feature(&cpu->env, ARM_FEATURE_EL2);
+    unset_feature(&cpu->env, ARM_FEATURE_EL3);
+    FIELD_DP64_IDREG(&cpu->isar, ID_AA64MMFR0, TGRAN16, 1);
+}
+
 static void aarch64_a76_initfn(Object *obj)
 {
     ARMCPU *cpu = ARM_CPU(obj);
@@ -1403,6 +1427,7 @@ static const ARMCPUInfo aarch64_cpus[] = {
     { .name = "cortex-a35",         .initfn = aarch64_a35_initfn },
     { .name = "cortex-a55",         .initfn = aarch64_a55_initfn },
     { .name = "cortex-a72",         .initfn = aarch64_a72_initfn },
+    { .name = "apple-cyclone",      .initfn = apple_cyclone_initfn },
     { .name = "cortex-a76",         .initfn = aarch64_a76_initfn },
     /*
      * The Cortex-A78AE differs slightly from the plain Cortex-A78. We don't

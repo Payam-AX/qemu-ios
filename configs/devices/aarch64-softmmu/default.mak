@@ -10,3 +10,6 @@ include ../arm-softmmu/default.mak
 # CONFIG_SBSA_REF=n
 # CONFIG_NPCM8XX=n
 CONFIG_VMAPPLE=n
+
+# Apple iPhone 5s (A7) bring-up skeleton
+CONFIG_IPHONE_5S=y
