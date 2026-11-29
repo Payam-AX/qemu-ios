@@ -32,7 +32,7 @@ fi
 check "write to 0x200000000 logged at PC 0x100000008" \
       'A7 unimplemented write 0x200000000 = 0x1234 size 4 PC=0x100000008'
 check "read from 0x200000004 logged at PC 0x10000000c" \
-      'A7 unimplemented read +0x200000004 size 4 PC=0x10000000c'
+      'A7 unimplemented read +0x200000004 = 0x0 size 4 PC=0x10000000c'
 check "MIDR_EL1 reads the placeholder 0x611f0010" 'X04=00000000611f0010'
 check "ID_AA64MMFR0_EL1 advertises 16K granules (TGRAN16=1)" 'X06=0000000000101124'
 

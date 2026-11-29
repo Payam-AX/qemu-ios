@@ -25,6 +25,7 @@
 #include "qapi/visitor.h"
 #include "hw/core/qdev-properties.h"
 #include "qemu/units.h"
+#include "qemu/log.h"
 #include "internals.h"
 #include "cpu-features.h"
 #include "cpregs.h"
@@ -334,6 +335,55 @@ static void aarch64_a72_initfn(Object *obj)
 }
 
 /*
+ * Apple implementation-defined registers S3_0_C15_Cm_Op2 (the "HID" family
+ * and friends). Real firmware reads-modifies-writes these during early boot;
+ * the A7 SecureROM's first call (0x100005ec0) sets two bits in
+ * S3_0_C15_C5_0. Until each one's behaviour is understood they are plain
+ * storage that LOGS its use, so a boot shows which ones matter.
+ * Storage is shared by both cores for now (a bring-up simplification).
+ */
+static uint64_t apple_impdef_regs[16][8];
+static unsigned apple_impdef_logged;
+
+static uint64_t apple_impdef_read(CPUARMState *env, const ARMCPRegInfo *ri)
+{
+    uint64_t v = apple_impdef_regs[ri->crm][ri->opc2];
+
+    if (apple_impdef_logged++ < 512) {
+        qemu_log_mask(LOG_UNIMP, "A7 impdef sysreg read  S3_0_C15_C%u_%u"
+                      " = 0x%" PRIx64 "\n", ri->crm, ri->opc2, v);
+    }
+    return v;
+}
+
+static void apple_impdef_write(CPUARMState *env, const ARMCPRegInfo *ri,
+                               uint64_t value)
+{
+    if (apple_impdef_logged++ < 512) {
+        qemu_log_mask(LOG_UNIMP, "A7 impdef sysreg write S3_0_C15_C%u_%u"
+                      " = 0x%" PRIx64 "\n", ri->crm, ri->opc2, value);
+    }
+    apple_impdef_regs[ri->crm][ri->opc2] = value;
+}
+
+static void define_apple_impdef_cp_reginfo(ARMCPU *cpu)
+{
+    for (int crm = 0; crm < 16; crm++) {
+        for (int op2 = 0; op2 < 8; op2++) {
+            ARMCPRegInfo reg = {
+                .name = g_strdup_printf("APPLE_S3_0_C15_C%d_%d", crm, op2),
+                .state = ARM_CP_STATE_AA64,
+                .opc0 = 3, .opc1 = 0, .crn = 15, .crm = crm, .opc2 = op2,
+                .access = PL1_RW, .type = ARM_CP_NO_RAW,
+                .readfn = apple_impdef_read,
+                .writefn = apple_impdef_write,
+            };
+            define_one_arm_cp_reg(cpu, &reg);
+        }
+    }
+}
+
+/*
  * Apple Cyclone (A7, S5L8960X, iPhone 5s): an ARMv8.0-A core with AArch32.
  * Initial functional model, built the way apple-swift was built from the
  * A15: start from a stock core and change what the stock kernel checks.
@@ -341,7 +391,8 @@ static void aarch64_a72_initfn(Object *obj)
  *   below are PLACEHOLDERS to be read from the real kernel/device tree.
  * - Cyclone supports 16K translation granules (iOS on A7 uses 16K pages);
  *   the A72 seed does not advertise them, so TGRAN16 is turned on here.
- * - No EL2/EL3: Apple's firmware runs at EL1 and the kernel's EL0 and EL1.
+ * - EL3 IS present: the A7 SecureROM writes VBAR_EL3 (found by running the
+ *   real ROM). EL2 is left out; nothing has needed it yet (unconfirmed).
  * - Apple-specific system registers (S3_x_c15_cy_z) are supplied by the
  *   S5L8960 machine as the firmware's use of them is qualified.
  */
@@ -353,8 +404,8 @@ static void apple_cyclone_initfn(Object *obj)
     cpu->dtb_compatible = "apple,cyclone";
     cpu->midr = 0x611f0010;                     /* placeholder part/rev */
     unset_feature(&cpu->env, ARM_FEATURE_EL2);
-    unset_feature(&cpu->env, ARM_FEATURE_EL3);
     FIELD_DP64_IDREG(&cpu->isar, ID_AA64MMFR0, TGRAN16, 1);
+    define_apple_impdef_cp_reginfo(cpu);
 }
 
 static void aarch64_a76_initfn(Object *obj)
