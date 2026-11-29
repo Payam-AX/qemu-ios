@@ -28,8 +28,12 @@
 #include "qapi/error.h"
 #include "qemu/error-report.h"
 #include "qemu/log.h"
+#include "qemu/timer.h"
 #include "hw/core/boards.h"
 #include "hw/core/loader.h"
+#include "hw/core/irq.h"
+#include "hw/core/or-irq.h"
+#include "hw/core/qdev-properties.h"
 #include "hw/arm/machines-qom.h"
 #include "system/address-spaces.h"
 #include "system/system.h"
@@ -53,6 +57,16 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8960State, S5L8960_MACHINE)
 /* Power-state registers (target in bits 3:0, actual in bits 7:4). */
 #define A7_PS_BASE    0x20E020000ULL
 #define A7_PS_SIZE    0x1000
+/* Interrupt controller: AIC v1 layout, found by comparing the ROM's accesses
+ * (+0x10, +0x3000 destinations, +0x4100/+0x4180 mask set/clear) with the A6. */
+#define A7_AIC_BASE   0x20E100000ULL
+#define A7_AIC_SIZE   0x8000
+#define A7_IRQS       192
+/* NAND controller: four channels, 0x4000 apart, from 0x20A080000. The ROM
+ * routes AIC interrupts 136..139 to CPU0, one per channel. */
+#define A7_ANC_BASE   0x20A080000ULL
+#define A7_ANC_SIZE   0x10000
+#define A7_ANC_IRQ0   136
 
 struct S5L8960State {
     MachineState parent_obj;
@@ -62,6 +76,12 @@ struct S5L8960State {
     MemoryRegion unimplemented;
     MemoryRegion clk;
     MemoryRegion ps;
+    MemoryRegion aic;
+    MemoryRegion anc;
+    uint32_t anc_regs[A7_ANC_SIZE / 4];
+    uint32_t level[A7_IRQS / 32], software[A7_IRQS / 32], mask[A7_IRQS / 32];
+    uint32_t destination[A7_IRQS];
+    uint32_t aic_global;
     uint32_t ps_regs[A7_PS_SIZE / 4];
     uint32_t clk_regs[A7_CLK_SIZE / 4];
     char *bootrom;
@@ -203,6 +223,156 @@ static const MemoryRegionOps a7_ps_ops = {
     .valid.max_access_size = 4,
 };
 
+/*
+ * AIC v1 interrupt controller, ported from the A6 machine's AP-side logic
+ * (s5l8950.c): per-source destination mask, software-set and mask registers,
+ * and an acknowledge register that returns 0x10000|irq and masks that source.
+ * Only core 0 is used so far; IPIs are not modelled.
+ */
+static void a7_irq_update(S5L8960State *s)
+{
+    bool pending = false;
+
+    for (int w = 0; w < A7_IRQS / 32; w++) {
+        uint32_t active = (s->level[w] | s->software[w]) & ~s->mask[w];
+
+        for (int b = 0; b < 32; b++) {
+            if ((active & (1u << b)) && (s->destination[w * 32 + b] & 1)) {
+                pending = true;
+            }
+        }
+    }
+    bool held = qatomic_read(&CPU(s->cpu[0])->interrupt_request) &
+                CPU_INTERRUPT_HARD;
+    if (pending != held) {
+        qemu_set_irq(qdev_get_gpio_in(DEVICE(s->cpu[0]), ARM_CPU_IRQ), pending);
+    }
+}
+
+static void a7_irq_raise(S5L8960State *s, int irq)
+{
+    s->level[irq / 32] |= 1u << (irq & 31);
+    a7_irq_update(s);
+}
+
+static uint64_t a7_aic_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5L8960State *s = opaque;
+    uint64_t v = 0;
+
+    if (off == 0) {
+        v = 1;
+    } else if (off == 4) {
+        v = A7_IRQS;
+    } else if (off == 0x10) {
+        v = s->aic_global;
+    } else if (off == 0x20 || off == 0x28) {
+        uint64_t ticks = qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) /
+                         gt_cntfrq_period_ns(s->cpu[0]);
+        v = off == 0x20 ? (uint32_t)ticks : ticks >> 32;
+    } else if (off == 0x2000) {
+        v = current_cpu == CPU(s->cpu[1]) ? 1 : 0;
+    } else if (off == 0x2004) {
+        for (int w = 0; w < A7_IRQS / 32 && !v; w++) {
+            uint32_t active = (s->level[w] | s->software[w]) & ~s->mask[w];
+
+            for (int b = 0; b < 32; b++) {
+                int irq = w * 32 + b;
+
+                if ((active & (1u << b)) && (s->destination[irq] & 1)) {
+                    s->mask[w] |= 1u << b;        /* ack masks the source */
+                    if (irq >= A7_ANC_IRQ0 && irq < A7_ANC_IRQ0 + 4) {
+                        s->level[w] &= ~(1u << b);  /* NAND fixture: edge */
+                    }
+                    v = 0x10000 | irq;
+                    break;
+                }
+            }
+        }
+        a7_irq_update(s);
+    } else if (off >= 0x3000 && off < 0x3000 + A7_IRQS * 4) {
+        v = s->destination[(off - 0x3000) / 4];
+    } else if (off >= 0x4100 && off < 0x4100 + A7_IRQS / 8) {
+        v = s->mask[(off - 0x4100) / 4];
+    } else if (off >= 0x4200 && off < 0x4200 + A7_IRQS / 8) {
+        v = s->level[(off - 0x4200) / 4];
+    }
+    a7_log(s, "aic", false, A7_AIC_BASE + off, v, size);
+    return v;
+}
+
+static void a7_aic_write(void *opaque, hwaddr off, uint64_t value,
+                         unsigned size)
+{
+    S5L8960State *s = opaque;
+
+    if (off == 0x10) {
+        s->aic_global = value;
+    } else if (off >= 0x3000 && off < 0x3000 + A7_IRQS * 4) {
+        s->destination[(off - 0x3000) / 4] = value;
+    } else if (off >= 0x4000 && off < 0x4000 + A7_IRQS / 8) {
+        s->software[(off - 0x4000) / 4] |= value;
+    } else if (off >= 0x4080 && off < 0x4080 + A7_IRQS / 8) {
+        s->software[(off - 0x4080) / 4] &= ~value;
+    } else if (off >= 0x4100 && off < 0x4100 + A7_IRQS / 8) {
+        s->mask[(off - 0x4100) / 4] |= value;
+    } else if (off >= 0x4180 && off < 0x4180 + A7_IRQS / 8) {
+        s->mask[(off - 0x4180) / 4] &= ~value;
+    }
+    a7_log(s, "aic", true, A7_AIC_BASE + off, value, size);
+    a7_irq_update(s);
+}
+
+static const MemoryRegionOps a7_aic_ops = {
+    .read = a7_aic_read,
+    .write = a7_aic_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
+/*
+ * NAND controller fixture. The ROM's command routine (0x100002e9c) writes
+ * 1 to the channel's register 0, then sleeps until its interrupt handler sets
+ * a software flag. So: a write of 1 to register 0 of channel n raises AIC
+ * interrupt 136+n. All registers are otherwise plain storage; the handler's
+ * accesses show up in the log, which says what to model next.
+ */
+static uint64_t a7_anc_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5L8960State *s = opaque;
+    uint32_t v = s->anc_regs[off >> 2];
+
+    a7_log(s, "anc", false, A7_ANC_BASE + off, v, size);
+    return v;
+}
+
+static void a7_anc_write(void *opaque, hwaddr off, uint64_t value,
+                         unsigned size)
+{
+    S5L8960State *s = opaque;
+
+    a7_log(s, "anc", true, A7_ANC_BASE + off, value, size);
+    if ((off & 0x3fff) == 8) {
+        s->anc_regs[off >> 2] &= ~value;          /* status: write 1 to clear */
+        return;
+    }
+    s->anc_regs[off >> 2] = value;
+    if ((off & 0x3fff) == 0 && (value & 1)) {
+        /* command accepted: report "done" (status bit 0), then interrupt */
+        s->anc_regs[(off | 8) >> 2] |= 1;
+        a7_irq_raise(s, A7_ANC_IRQ0 + (off >> 14));
+    }
+}
+
+static const MemoryRegionOps a7_anc_ops = {
+    .read = a7_anc_read,
+    .write = a7_anc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 4,
+};
+
 static void a7_init(MachineState *machine)
 {
     S5L8960State *s = S5L8960_MACHINE(machine);
@@ -223,6 +393,13 @@ static void a7_init(MachineState *machine)
     memory_region_init_io(&s->ps, OBJECT(s), &a7_ps_ops, s, "a7.ps",
                           A7_PS_SIZE);
     memory_region_add_subregion_overlap(sysmem, A7_PS_BASE, &s->ps, 1);
+
+    memory_region_init_io(&s->aic, OBJECT(s), &a7_aic_ops, s, "a7.aic",
+                          A7_AIC_SIZE);
+    memory_region_add_subregion_overlap(sysmem, A7_AIC_BASE, &s->aic, 1);
+    memory_region_init_io(&s->anc, OBJECT(s), &a7_anc_ops, s, "a7.anc",
+                          A7_ANC_SIZE);
+    memory_region_add_subregion_overlap(sysmem, A7_ANC_BASE, &s->anc, 1);
 
     memory_region_add_subregion(sysmem, A7_RAM_BASE, machine->ram);
 
@@ -257,6 +434,23 @@ static void a7_init(MachineState *machine)
                                  &error_abort);
         qdev_realize(DEVICE(cpu), NULL, &error_fatal);
         object_unref(cpu);
+
+        /*
+         * Wiring taken from the A6 machine: the ARM generic timers (physical
+         * and virtual) are OR'd together and drive the core's FIQ line. The
+         * SecureROM arms CNTP_TVAL and then sleeps in wfi, so without this
+         * nothing can ever wake it.
+         */
+        DeviceState *timers = qdev_new(TYPE_OR_IRQ);
+
+        qdev_prop_set_uint16(timers, "num-lines", 2);
+        qdev_realize_and_unref(timers, NULL, &error_fatal);
+        qdev_connect_gpio_out(DEVICE(s->cpu[i]), GTIMER_PHYS,
+                              qdev_get_gpio_in(timers, 0));
+        qdev_connect_gpio_out(DEVICE(s->cpu[i]), GTIMER_VIRT,
+                              qdev_get_gpio_in(timers, 1));
+        qdev_connect_gpio_out(timers, 0,
+                              qdev_get_gpio_in(DEVICE(s->cpu[i]), ARM_CPU_FIQ));
     }
 }
 
