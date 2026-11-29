@@ -42,7 +42,7 @@ jobs:
             --disable-docs --disable-tools --disable-werror
 
       - name: Build qemu-system-aarch64.exe
-        run: ninja -C build -j"$(nproc)" qemu-system-aarch64
+        run: ninja -C build -j"$(nproc)" qemu-system-aarch64.exe
 
       # Not fatal: if the smoke script misbehaves under MSYS2 the exe is still
       # packaged below, and the zip's run-a7.bat lets you run the same test by hand.
