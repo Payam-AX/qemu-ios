@@ -1,0 +1,55 @@
+name: A7 (iPhone 5s) build and smoke test
+
+# Builds the aarch64 engine with the iPhone-5s skeleton machine on every push to
+# an a7-* branch, then runs tests/a7/smoke.sh. The smoke log is kept as an
+# artifact so a failure can be read without rebuilding.
+on:
+  push:
+    branches: ['a7-*']
+  pull_request:
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential ninja-build python3-pip python3-venv \
+            pkg-config libglib2.0-dev libpixman-1-dev libfdt-dev libssl-dev flex bison
+          python3 -m pip install --break-system-packages meson ninja
+
+      - name: ccache
+        uses: hendrikmuhs/ccache-action@v1.2
+        with:
+          key: a7-aarch64-softmmu
+          max-size: 1G
+
+      - name: Configure (aarch64-softmmu, minimal features)
+        run: |
+          mkdir -p build && cd build
+          ../configure --target-list=aarch64-softmmu --without-default-features \
+            --enable-tcg --enable-fdt=system --disable-docs --disable-tools \
+            --disable-werror
+          # the A4/A6 device models use OpenSSL AES/BN; link it
+          meson configure . -Dc_link_args=-lcrypto
+
+      - name: Build qemu-system-aarch64
+        run: ninja -C build -j"$(nproc)" qemu-system-aarch64
+
+      - name: Smoke test
+        run: bash tests/a7/smoke.sh build/qemu-system-aarch64 tests/a7/a7-test-rom.bin a7-smoke.log
+
+      - name: Keep the smoke log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a7-smoke-log
+          path: a7-smoke.log
+          if-no-files-found: ignore
