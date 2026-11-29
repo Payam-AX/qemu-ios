@@ -34,7 +34,7 @@ jobs:
       - name: Configure (aarch64-softmmu, minimal features)
         run: |
           mkdir -p build && cd build
-          ../configure --target-list=aarch64-softmmu --without-default-features \
+          ../configure --cc="ccache gcc" --target-list=aarch64-softmmu --without-default-features \
             --enable-tcg --enable-fdt=system --disable-docs --disable-tools \
             --disable-werror
           # the A4/A6 device models use OpenSSL AES/BN; link it
