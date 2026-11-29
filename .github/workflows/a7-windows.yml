@@ -25,19 +25,20 @@ jobs:
         with:
           msystem: MINGW64
           update: true
+          suppress-deprecation-warnings: msystem-mingw64
           install: >-
             git base-devel flex bison
             mingw-w64-x86_64-toolchain mingw-w64-x86_64-python
             mingw-w64-x86_64-python-pip mingw-w64-x86_64-meson
             mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf
             mingw-w64-x86_64-glib2 mingw-w64-x86_64-pixman
-            mingw-w64-x86_64-dtc mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-openssl
 
       - name: Configure
         run: |
           mkdir -p build && cd build
           ../configure --target-list=aarch64-softmmu --with-devices-aarch64=a7 \
-            --without-default-features --enable-tcg --enable-fdt=system \
+            --without-default-features --enable-tcg --enable-fdt=internal \
             --disable-docs --disable-tools --disable-werror
           meson configure . -Dc_link_args=-lcrypto
 
