@@ -32,7 +32,7 @@ jobs:
             mingw-w64-x86_64-python-pip mingw-w64-x86_64-meson
             mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf
             mingw-w64-x86_64-glib2 mingw-w64-x86_64-pixman
-            mingw-w64-x86_64-openssl
+            mingw-w64-x86_64-openssl mingw-w64-x86_64-glew
 
       - name: Configure
         run: |
@@ -40,7 +40,6 @@ jobs:
           ../configure --target-list=aarch64-softmmu --with-devices-aarch64=a7 \
             --without-default-features --enable-tcg --enable-fdt=internal \
             --disable-docs --disable-tools --disable-werror
-          meson configure . -Dc_link_args=-lcrypto
 
       - name: Build qemu-system-aarch64.exe
         run: ninja -C build -j"$(nproc)" qemu-system-aarch64
