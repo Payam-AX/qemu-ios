@@ -1,0 +1,86 @@
+name: A7 (iPhone 5s) Windows build
+
+# Builds qemu-system-aarch64.exe with the iPhone-5s skeleton natively on Windows
+# (MSYS2 / MinGW-w64), using the reduced "portable" device set the LightTouch app
+# itself ships (configs/devices/aarch64-softmmu/a7.mak). The result is uploaded
+# as a zip: the .exe, the DLLs it needs, the 28-byte test ROM and run-a7.bat.
+on:
+  push:
+    branches: ['a7-*']
+  workflow_dispatch:
+
+jobs:
+  windows:
+    runs-on: windows-2022
+    timeout-minutes: 180
+    defaults:
+      run:
+        shell: msys2 {0}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            git base-devel flex bison
+            mingw-w64-x86_64-toolchain mingw-w64-x86_64-python
+            mingw-w64-x86_64-python-pip mingw-w64-x86_64-meson
+            mingw-w64-x86_64-ninja mingw-w64-x86_64-pkgconf
+            mingw-w64-x86_64-glib2 mingw-w64-x86_64-pixman
+            mingw-w64-x86_64-dtc mingw-w64-x86_64-openssl
+
+      - name: Configure
+        run: |
+          mkdir -p build && cd build
+          ../configure --target-list=aarch64-softmmu --with-devices-aarch64=a7 \
+            --without-default-features --enable-tcg --enable-fdt=system \
+            --disable-docs --disable-tools --disable-werror
+          meson configure . -Dc_link_args=-lcrypto
+
+      - name: Build qemu-system-aarch64.exe
+        run: ninja -C build -j"$(nproc)" qemu-system-aarch64
+
+      # Not fatal: if the smoke script misbehaves under MSYS2 the exe is still
+      # packaged below, and the zip's run-a7.bat lets you run the same test by hand.
+      - name: Smoke test
+        continue-on-error: true
+        run: bash tests/a7/smoke.sh build/qemu-system-aarch64.exe tests/a7/a7-test-rom.bin a7-smoke.log
+
+      - name: Package
+        run: |
+          mkdir -p dist
+          cp build/qemu-system-aarch64.exe dist/
+          ldd dist/qemu-system-aarch64.exe | awk '/mingw64/ {print $3}' | sort -u | xargs -I{} cp "{}" dist/
+          cp tests/a7/a7-test-rom.bin dist/
+          cat > dist/run-a7.bat <<'BAT'
+          @echo off
+          rem Usage: run-a7.bat [path-to-bootrom]   (default: the built-in test ROM)
+          rem The program loops forever, so press Ctrl+C after a few seconds.
+          set ROM=%~1
+          if "%ROM%"=="" set ROM=a7-test-rom.bin
+          qemu-system-aarch64.exe -M iPhone-5s,bootrom=%ROM% -display none -monitor none -serial none -d unimp,cpu -D a7.log
+          echo.
+          echo ---- a7.log (first 40 lines) ----
+          powershell -NoProfile -Command "Get-Content a7.log -TotalCount 40"
+          BAT
+          unix2dos dist/run-a7.bat 2>/dev/null || sed -i 's/$/\r/' dist/run-a7.bat
+          ls -la dist
+
+      - name: Upload the Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: a7-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+      - name: Keep the smoke log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a7-windows-smoke-log
+          path: a7-smoke.log
+          if-no-files-found: ignore
