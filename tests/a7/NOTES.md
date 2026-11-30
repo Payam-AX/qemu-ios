@@ -46,22 +46,57 @@ A line like that at the end of the log is a poll loop = the next block to model.
     the channel interrupt. The ROM sends four commands (0x1, 0x5, 0xd and one
     with 0x204138 in +0x4), takes four IRQs, and the NAND channel init passes.
 
-## Where it stops now
-After the four NAND interrupts the ROM's scheduler idles in `wfi`
-(0x1000004e0, called from 0x1000092c8) and no further exception arrives. No
-CNTP timer is armed and no further hardware access is made. It looks like a
-wait for an external event (the shape fits USB/DFU with nothing to boot), but
-that is an inference: no USB block has been seen touched yet.
+11. NAND command data phases. The handler (0x100003124) reads channel status
+    at +0x8: bit 0 RX ready, bit 1 TX has room (bits 10:6 = TX fill), bits
+    15:11 = RX fill level. It copies min(level, remaining) bytes through the
+    FIFO registers (+0x20 RX, TX register address held in the channel table)
+    and only signals the waiting task when a buffer is complete. Command word
+    (+0x4) bit 8 is set while a command is in flight and cleared by the
+    handler on completion. Fixture: after a start write the status is set to
+    0xf803 after 20 us, and the interrupt is re-raised while bit 8 stays set.
+    The RX FIFO returns zeros, so the NAND "ID" reads as 0: no usable NAND.
+12. Completion must be DELAYED. The data-read routine writes the start bit
+    (reg 0) first and the command word (+0x4) a few instructions later;
+    raising the interrupt synchronously ran the handler too early and the ROM
+    then waited forever.
+13. 64-bit accesses. The ROM uses 8-byte loads/stores on several blocks. A
+    fixture declaring a 4-byte maximum raised a Data Abort, which sent the ROM
+    to its panic path and a reset. All fixtures now accept 8 bytes (split).
+14. Mailbox-like block at 0x20D001000 (guess: Secure Enclave mailbox): 64-bit
+    send word at +0x10 (the ROM sends 0x170ff), 64-bit receive word at +0x38,
+    status +0x08 (bit 16 = send full) and +0x20 (bit 17 = receive empty). IRQ
+    47 is routed to core 0. Fixture: never full, always empty. No reply ever
+    comes; the ROM times out and continues.
+15. Reset block at 0x20E027000: the ROM's reset routine (0x100000ebc) writes
+    +0xc=0, +4=1, +0=0x80000000, +0xc=4, +0=0 and then spins at 0x100008964.
+    Not modelled; seeing these writes means the ROM decided to reset.
+16. USB at 0x20C100000, AIC source 162, is a Synopsys DWC2 OTG core in device
+    mode: +0x10 GRSTCTL (write 1, poll bit 0 clear, then bit 31), +0x0c GUSBCFG,
+    +0x08 GAHBCFG (0x2f), +0x14 write all ones, +0x18 GINTMSK (0x3000 =
+    reset+enumdone), endpoint interrupt clears at +0x908.. and +0xb08... The
+    A6 machine drives the same IP with the S5L8900 OTG model, reused here
+    (GHWCFG1..4 are the A6's and unverified for the A7).
+17. The core's DMA registers are 32-bit; the ROM's buffers are in SRAM at
+    0x1_8008_xxxx and the core DMAs to 0x0_8008_xxxx. Fixture: alias that low
+    window onto the SRAM.
 
+## Where it stops now
+The ROM enumerates as a USB device and the built-in test host reports
+"device configured (configuration value 1)": the A7 SecureROM is in DFU mode
+(no bootable NAND was found, so it falls back to USB). It then waits for a
+host to send an image. Run with a bridged host to talk to it from outside:
+    -M iPhone-5s,bootrom=<ROM>,usb-tcp-addr=127.0.0.1:1235
 Next things to try, in order:
-- Look at what the ROM's boot task decides after NAND init (follow the code
-  from the scheduler, 0x100008ecc, and the "Reading LLB" path).
-- Model the still-unmodelled blocks it touches: 0x20E300000 (+0x120..0x12C),
-  0x20E010000 (divider-like, written 0x80000001), 0x202220000 (64-bit values
-  as lo/hi pairs), 0x20E029000/0x20E02A000 (read-only so far), 0x202240000,
-  0x20C900000, 0x20C000000, 0x20E032000, 0x20E01C000.
-- If the ROM is waiting for USB, find the USB block (watch for a new page the
-  ROM touches) before anything else.
+- Confirm DFU by logging the descriptors the ROM returns (VID/PID, DFU
+  interface) from the USB model's trace.
+- Provide a host that can send the first-stage loader over DFU. The ROM will
+  verify the image's signature itself, so a genuine IPSW iBoot is needed.
+- Model the Secure Enclave mailbox reply (item 14) only if the ROM needs it
+  after receiving an image; it has not so far.
+- Still unmodelled but harmless so far: 0x20E300000 (+0x120..0x12C and a
+  large table), 0x20E010000, 0x202220000, 0x20E029000/0x20E02A000,
+  0x202240000, 0x20C000000, 0x20E032000, 0x20E01C000, the AIC page +0x1020
+  (a long timeout loop at 0x10000a2fc).
 
 ## Known assumptions still unverified
 SecureROM base 0x1_0000_0000 and SRAM base 0x1_8000_0000 worked for this ROM.

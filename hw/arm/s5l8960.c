@@ -34,6 +34,8 @@
 #include "hw/core/irq.h"
 #include "hw/core/or-irq.h"
 #include "hw/core/qdev-properties.h"
+#include "hw/core/sysbus.h"
+#include "hw/arm/ipod_touch_usb_otg.h"
 #include "hw/arm/machines-qom.h"
 #include "system/address-spaces.h"
 #include "system/system.h"
@@ -67,18 +69,44 @@ OBJECT_DECLARE_SIMPLE_TYPE(S5L8960State, S5L8960_MACHINE)
 #define A7_ANC_BASE   0x20A080000ULL
 #define A7_ANC_SIZE   0x10000
 #define A7_ANC_IRQ0   136
+#define A7_ANC_LATENCY_NS 20000   /* command completion delay (fixture) */
+/* Mailbox-like block at 0x20D001000 (guess: the Secure Enclave mailbox): a
+ * 64-bit send word at +0x10, a 64-bit receive word at +0x38, status at +0x08
+ * (bit 16 = send FIFO full) and +0x20 (bit 17 = receive FIFO empty). */
+#define A7_MBOX_BASE  0x20D001000ULL
+#define A7_MBOX_SIZE  0x1000
+/*
+ * USB device controller at 0x20C100000, AIC source 162. Identified from the
+ * ROM's own register accesses: +0x10 core soft reset (write 1, poll bit 0
+ * clear, then bit 31 AHB-idle), +0x0c GUSBCFG (0x1408), +0x08 GAHBCFG (0x2f),
+ * +0x14 write-all-ones to clear status, +0x18 unmask reset+enumdone (0x3000),
+ * per-endpoint interrupt clears at +0x908.. and +0xb08..: a Synopsys DWC2 OTG
+ * core in device mode. The A6 machine drives the same IP with the S5L8900
+ * OTG model, reused here. ID registers (GHWCFG1..4) are the A6's, unverified
+ * for the A7.
+ */
+#define A7_USB_BASE   0x20C100000ULL
+#define A7_USB_IRQ    162
 
 struct S5L8960State {
     MachineState parent_obj;
     ARMCPU *cpu[2];
     MemoryRegion rom;
     MemoryRegion sram;
+    MemoryRegion sram_dma;     /* 32-bit DMA view of the SRAM (see a7_init) */
     MemoryRegion unimplemented;
     MemoryRegion clk;
     MemoryRegion ps;
     MemoryRegion aic;
     MemoryRegion anc;
+    MemoryRegion mbox;
+    char *usb_tcp_addr;      /* optional host USB bridge, e.g. 127.0.0.1:1235 */
+    uint32_t mbox_regs[A7_MBOX_SIZE / 4];
     uint32_t anc_regs[A7_ANC_SIZE / 4];
+    QEMUTimer *anc_timer;
+    unsigned anc_start_pending;    /* channels whose start bit was written */
+    unsigned anc_recheck_pending;  /* channels to re-raise while in flight */
+    unsigned anc_rechecks;
     uint32_t level[A7_IRQS / 32], software[A7_IRQS / 32], mask[A7_IRQS / 32];
     uint32_t destination[A7_IRQS];
     uint32_t aic_global;
@@ -183,7 +211,9 @@ static const MemoryRegionOps a7_clk_ops = {
     .write = a7_clk_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
+    .valid.max_access_size = 8,    /* the ROM does 64-bit accesses */
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,     /* split into two 32-bit halves */
 };
 
 /*
@@ -220,7 +250,9 @@ static const MemoryRegionOps a7_ps_ops = {
     .write = a7_ps_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
+    .valid.max_access_size = 8,    /* the ROM does 64-bit accesses */
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,     /* split into two 32-bit halves */
 };
 
 /*
@@ -328,7 +360,9 @@ static const MemoryRegionOps a7_aic_ops = {
     .write = a7_aic_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
+    .valid.max_access_size = 8,    /* the ROM does 64-bit accesses */
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,     /* split into two 32-bit halves */
 };
 
 /*
@@ -338,6 +372,37 @@ static const MemoryRegionOps a7_aic_ops = {
  * interrupt 136+n. All registers are otherwise plain storage; the handler's
  * accesses show up in the log, which says what to model next.
  */
+/*
+ * A command takes time on real hardware. The ROM's data-read routine writes
+ * the start bit (register 0) first and arms the receive side with a command-
+ * word write (register +4) a few instructions later, so completing at once
+ * would run the handler before the ROM has set up. Complete after a short
+ * delay instead.
+ */
+static void a7_anc_complete(void *opaque)
+{
+    S5L8960State *s = opaque;
+
+    for (int ch = 0; ch < 4; ch++) {
+        unsigned bit = 1u << ch;
+        /* command word (+4) bit 8 is set while a command is in flight and the
+         * handler clears it on completion (0x100003354), so while it stays set
+         * the controller keeps interrupting, as it would with data remaining */
+        bool inflight = s->anc_regs[((ch << 14) | 4) >> 2] & 0x100;
+        bool fire = (s->anc_start_pending & bit) ||
+                    ((s->anc_recheck_pending & bit) && inflight &&
+                     s->anc_rechecks < 4096);
+
+        s->anc_start_pending &= ~bit;
+        s->anc_recheck_pending &= ~bit;
+        if (fire) {
+            s->anc_rechecks++;
+            s->anc_regs[((ch << 14) | 8) >> 2] |= 3 | (31 << 11);
+            a7_irq_raise(s, A7_ANC_IRQ0 + ch);
+        }
+    }
+}
+
 static uint64_t a7_anc_read(void *opaque, hwaddr off, unsigned size)
 {
     S5L8960State *s = opaque;
@@ -355,13 +420,26 @@ static void a7_anc_write(void *opaque, hwaddr off, uint64_t value,
     a7_log(s, "anc", true, A7_ANC_BASE + off, value, size);
     if ((off & 0x3fff) == 8) {
         s->anc_regs[off >> 2] &= ~value;          /* status: write 1 to clear */
+        s->anc_recheck_pending |= 1u << (off >> 14);
+        timer_mod(s->anc_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A7_ANC_LATENCY_NS);
         return;
     }
     s->anc_regs[off >> 2] = value;
     if ((off & 0x3fff) == 0 && (value & 1)) {
-        /* command accepted: report "done" (status bit 0), then interrupt */
-        s->anc_regs[(off | 8) >> 2] |= 1;
-        a7_irq_raise(s, A7_ANC_IRQ0 + (off >> 14));
+        /*
+         * Status, as read by the handler at 0x100003124:
+         *   bit 0  RX ready, bit 1  TX has room (bits 10:6 = TX fill level),
+         *   bits 15:11 = RX fill level.
+         * With bits 0 and 1 set the handler runs its TX branch (0x3188) and
+         * falls straight into its RX branch (0x3268), so one interrupt with
+         * TX room and a full RX FIFO carries a command through both phases.
+         * Commands with no buffers just complete. Set when the delay ends.
+         */
+        s->anc_start_pending |= 1u << (off >> 14);
+        s->anc_rechecks = 0;
+        timer_mod(s->anc_timer,
+                  qemu_clock_get_ns(QEMU_CLOCK_VIRTUAL) + A7_ANC_LATENCY_NS);
     }
 }
 
@@ -370,8 +448,62 @@ static const MemoryRegionOps a7_anc_ops = {
     .write = a7_anc_write,
     .endianness = DEVICE_LITTLE_ENDIAN,
     .valid.min_access_size = 4,
-    .valid.max_access_size = 4,
+    .valid.max_access_size = 8,    /* the ROM does 64-bit accesses */
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,     /* split into two 32-bit halves */
 };
+
+/*
+ * Mailbox fixture, from the ROM's send routine (0x100000ab8) and receive
+ * routine (0x100000a08): receive tests bit 17 of +0x20 ("empty"), else reads
+ * the 64-bit word at +0x38; send tests bit 16 of +0x08 ("full"), else writes
+ * the 64-bit word at +0x10. Here: always empty and never full, so the ROM
+ * waits for a reply that never comes instead of spinning on zero words.
+ */
+static uint64_t a7_mbox_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5L8960State *s = opaque;
+    uint32_t v = s->mbox_regs[off >> 2];
+
+    if (off == 0x20) {
+        v |= BIT(17);
+    } else if (off == 0x08) {
+        v &= ~BIT(16);
+    }
+    a7_log(s, "mbox", false, A7_MBOX_BASE + off, v, size);
+    return v;
+}
+
+static void a7_mbox_write(void *opaque, hwaddr off, uint64_t value,
+                          unsigned size)
+{
+    S5L8960State *s = opaque;
+
+    s->mbox_regs[off >> 2] = value;
+    a7_log(s, "mbox", true, A7_MBOX_BASE + off, value, size);
+}
+
+static const MemoryRegionOps a7_mbox_ops = {
+    .read = a7_mbox_read,
+    .write = a7_mbox_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid.min_access_size = 4,
+    .valid.max_access_size = 8,    /* the ROM does 64-bit accesses */
+    .impl.min_access_size = 4,
+    .impl.max_access_size = 4,     /* split into two 32-bit halves */
+};
+
+static void a7_irq_set(void *opaque, int irq, int level)
+{
+    S5L8960State *s = opaque;
+
+    if (level) {
+        s->level[irq / 32] |= 1u << (irq & 31);
+    } else {
+        s->level[irq / 32] &= ~(1u << (irq & 31));
+    }
+    a7_irq_update(s);
+}
 
 static void a7_init(MachineState *machine)
 {
@@ -401,6 +533,26 @@ static void a7_init(MachineState *machine)
                           A7_ANC_SIZE);
     memory_region_add_subregion_overlap(sysmem, A7_ANC_BASE, &s->anc, 1);
 
+    memory_region_init_io(&s->mbox, OBJECT(s), &a7_mbox_ops, s, "a7.mbox",
+                          A7_MBOX_SIZE);
+    memory_region_add_subregion_overlap(sysmem, A7_MBOX_BASE, &s->mbox, 1);
+
+    {
+        /* Same hardware IP and the same model as the A6 machine's USB. */
+        uint32_t hwcfg[] = {0, 0x7a8f60d0, 0x082000e8, 0x01f08024};
+        DeviceState *usb = ipod_touch_init_usb_otg(
+            qemu_allocate_irq(a7_irq_set, s, A7_USB_IRQ), hwcfg);
+        synopsys_usb_state *otg = S5L8900USBOTG(usb);
+
+        synopsys_usb_set_tcp_addr(otg, s->usb_tcp_addr);
+        otg->builtin_host = !otg->server_host && !getenv("IT_USB_TCP");
+        sysbus_realize_and_unref(SYS_BUS_DEVICE(usb), &error_fatal);
+        memory_region_add_subregion_overlap(sysmem, A7_USB_BASE, &otg->iomem,
+                                            1);
+    }
+
+    s->anc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a7_anc_complete, s);
+
     memory_region_add_subregion(sysmem, A7_RAM_BASE, machine->ram);
 
     /* The SecureROM region must exist for rom_add_file_fixed to fill it. */
@@ -411,6 +563,16 @@ static void a7_init(MachineState *machine)
     memory_region_init_ram(&s->sram, NULL, "a7.sram", A7_SRAM_SIZE,
                            &error_fatal);
     memory_region_add_subregion(sysmem, A7_SRAM_BASE, &s->sram);
+    /*
+     * The USB core's DMA registers hold 32-bit addresses, but the ROM's
+     * buffers live in SRAM at 0x1_8008_xxxx: the controller DMAs to
+     * 0x0_8008_xxxx (seen in the log as writes with PC=0). Fixture: alias that
+     * low window onto the SRAM so those transfers land in the buffer.
+     */
+    memory_region_init_alias(&s->sram_dma, NULL, "a7.sram-dma", &s->sram, 0,
+                             A7_SRAM_SIZE);
+    memory_region_add_subregion_overlap(sysmem, A7_SRAM_BASE & 0xffffffffULL,
+                                        &s->sram_dma, 1);
 
     if (s->bootrom) {
         if (rom_add_file_fixed(s->bootrom, A7_ROM_BASE, -1) < 0) {
@@ -467,6 +629,19 @@ static void a7_set_bootrom(Object *obj, const char *value, Error **errp)
     s->bootrom = g_strdup(value);
 }
 
+static char *a7_get_usb_tcp(Object *obj, Error **errp)
+{
+    return g_strdup(S5L8960_MACHINE(obj)->usb_tcp_addr);
+}
+
+static void a7_set_usb_tcp(Object *obj, const char *value, Error **errp)
+{
+    S5L8960State *s = S5L8960_MACHINE(obj);
+
+    g_free(s->usb_tcp_addr);
+    s->usb_tcp_addr = g_strdup(value);
+}
+
 static void a7_class_init(ObjectClass *klass, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(klass);
@@ -480,6 +655,10 @@ static void a7_class_init(ObjectClass *klass, const void *data)
     mc->default_ram_id = "a7.dram";
     object_class_property_add_str(klass, "bootrom", a7_get_bootrom,
                                   a7_set_bootrom);
+    object_class_property_add_str(klass, "usb-tcp-addr", a7_get_usb_tcp,
+                                  a7_set_usb_tcp);
+    object_class_property_set_description(klass, "usb-tcp-addr",
+        "host USB bridge address host:port (default: built-in test host)");
     object_class_property_set_description(klass, "bootrom",
         "S5L8960X SecureROM image, loaded at 0x100000000 (supplied by you)");
 }
