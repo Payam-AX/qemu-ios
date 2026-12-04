@@ -98,6 +98,70 @@ Next things to try, in order:
   0x202240000, 0x20C000000, 0x20E032000, 0x20E01C000, the AIC page +0x1020
   (a long timeout loop at 0x10000a2fc).
 
+
+## Direct-kernel boot of iOS 10.3.3 (14G60) on the iPhone 5s: how far it gets
+Run (needs the kernelcache and device tree from your own IPSW; never commit them):
+    qemu-system-aarch64 -M iPhone-5s -kernel kernelcache.release.iphone6 \
+        -dtb DeviceTree.n51ap.im4p -append "-v serial=3 debug=0x14e cpus=1" \
+        -display none -monitor none -serial stdio
+
+Result: the real XNU 3789.70.16 kernel (RELEASE_ARM64_S5L8960X) starts, enables
+its MMU, parses the device tree, runs its scheduler (100 Hz FIQ timer ticks),
+starts IOKit and prints, on uart0:
+    iBoot version: iBoot-1704.10
+    AppleKeyStore starting (BUILT: Jun 15 2017 18:52:51)
+    AppleCredentialManager::start called
+then idles forever: it has no root device (no ramdisk, no storage).
+
+Facts established, each by running the real kernel and reading its own code:
+18. The kernelcache (IM4P, "complzss", LZSS, adler32-checked) and the
+    DeviceTree (IM4P, raw) are NOT encrypted. 23.6 MB Mach-O, arm64, entry
+    0xfffffff007085070 (a branch to _start at 0xfffffff007087058), linked with
+    its prelinked kexts below __TEXT.
+19. Handover (what iBoot does): x0 = physical address of boot_args; the kernel
+    reads virtBase(+8) physBase(+16) memSize(+24) topOfKernelData(+32) and
+    builds its page tables at topOfKernelData. Layout used: physBase =
+    0x800000000, virtBase = 0xfffffff006000000 (2 MB aligned, below the lowest
+    segment), every segment at phys = V - virtBase + physBase; boot_args,
+    device tree, EL3 monitor page, then topOfKernelData. deviceTreeP is a
+    virtual address (virtBase + offset). Revision 2 / Version 2 worked.
+20. The device tree's placeholder properties have bit 31 set in their length.
+    The kernel's parser does not mask it (it jumped 2 GB away). iBoot clears it
+    on every property; so does the loader.
+21. Frequencies in /cpus/cpu0 are 8-byte properties (timebase, clock, fixed,
+    bus, memory, peripheral). Zero timebase panics: "rtclock timebase_callback:
+    invalid constant". /chosen chip-id, board-id, unique-chip-id, random-seed,
+    debug-enabled, firmware-version are filled in.
+22. iBoot carves vram, pram and stram out of the TOP of DRAM and describes them
+    in the tree; boot_args memSize stops below them while memSizeActual is the
+    full DRAM. The kernel maps pram and reads a header from it; an unknown
+    header just clears the region. (Placeholder base/size of zero faulted.)
+23. CPACR_EL1.FPEN must be enabled at entry (early C code uses NEON).
+24. The kernel uses 34 distinct Apple implementation-defined registers across
+    S3_0..S3_6_C15_* (HID family and more); op1 4..6 are accessible from EL1 on
+    Apple cores, which QEMU's op1 permission check forbids, hence the
+    ARM_CP_APPLE_ANY_EL1 flag. Stubs are marked ARM_CP_OVERRIDE so any real
+    definition wins.
+25. The kernel makes one secure-monitor call, `smc #0x11` (0xfffffff007087b94,
+    a two-instruction wrapper): Apple's KPP monitor on A7..A9, resident at EL3.
+    The CPU keeps EL3; a stub vector table (SMC from lower EL = "mov x0,#0;
+    eret") is installed at VBAR_EL3. Returning 0 was accepted.
+26. Serial: uart0 is a Samsung UART at 0x20a0a0000, interrupt 140 (device
+    tree); the engine's existing exynos4210 UART model works unchanged.
+
+## Next for the kernel boot
+- It waits for a root device. Options, in order of effort:
+  a) a ramdisk: the restore ramdisk (058-74940-063.dmg, 41 MB, HFS+) via
+     boot-arg rd=md0 and a /chosen/memory-map "RAMDisk" entry; first check
+     whether it is encrypted (an IM4P with a KBAG would need keys we do not
+     have);
+  b) real storage: /ans (an IOP + RTKit-style protocol, firmware preloaded by
+     iBoot and not in the IPSW) and an APFS root: large.
+- Watch for the Secure Enclave (/sep mailbox at 0x20d000000): the kernel will
+  probe it; the current mailbox fixture never replies.
+- Unmodelled hardware shows in the log (-d unimp): so far the kernel has made
+  no MMIO access at all before idling.
+
 ## Known assumptions still unverified
 SecureROM base 0x1_0000_0000 and SRAM base 0x1_8000_0000 worked for this ROM.
 DRAM base 0x8_0000_0000 and the 1 GiB size are unverified (the ROM has not

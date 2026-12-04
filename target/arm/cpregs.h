@@ -155,6 +155,14 @@ enum {
      * without the BQL.
      */
     ARM_CP_IO_READ_UNLOCKED      = 1 << 23,
+    /*
+     * Flag: skip the check that the permissions are no laxer than the
+     * architectural minimum EL implied by opc1. Apple cores make their
+     * implementation-defined S3_4..6_C15_* registers accessible to EL1
+     * (the iOS kernel uses them), which the architecture would reserve for
+     * EL2/EL3.
+     */
+    ARM_CP_APPLE_ANY_EL1         = 1 << 24,
 };
 
 /*

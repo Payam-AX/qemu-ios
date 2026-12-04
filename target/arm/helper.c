@@ -8036,7 +8036,7 @@ void define_one_arm_cp_reg(ARMCPU *cpu, const ARMCPRegInfo *r)
      * here that the reginfo's specified permissions are strict enough
      * to encompass the generic architectural permission check.
      */
-    if (r->state != ARM_CP_STATE_AA32) {
+    if (r->state != ARM_CP_STATE_AA32 && !(r->type & ARM_CP_APPLE_ANY_EL1)) {
         CPAccessRights mask;
         switch (r->opc1) {
         case 0:

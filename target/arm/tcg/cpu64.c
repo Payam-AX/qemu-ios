@@ -335,23 +335,26 @@ static void aarch64_a72_initfn(Object *obj)
 }
 
 /*
- * Apple implementation-defined registers S3_0_C15_Cm_Op2 (the "HID" family
- * and friends). Real firmware reads-modifies-writes these during early boot;
- * the A7 SecureROM's first call (0x100005ec0) sets two bits in
- * S3_0_C15_C5_0. Until each one's behaviour is understood they are plain
- * storage that LOGS its use, so a boot shows which ones matter.
- * Storage is shared by both cores for now (a bring-up simplification).
+ * Apple implementation-defined registers S3_<op1>_C15_Cm_<op2> (the "HID"
+ * family and friends). Real firmware and the iOS kernel read-modify-write
+ * these during early boot: the A7 SecureROM sets two bits in S3_0_C15_C5_0
+ * (0x100005ec0), and the iOS 10.3.3 kernel touches 34 distinct ones across
+ * op1 = 0..6 (found by scanning its text). Until each one's behaviour is
+ * understood they are plain storage that LOGS its use, so a boot shows which
+ * ones matter. Encodings QEMU already defines (the Cortex-A72 seed has
+ * CPUACTLR and friends at op1 = 1, Cm = 2) are left alone. Storage is shared
+ * by both cores for now (a bring-up simplification).
  */
-static uint64_t apple_impdef_regs[16][8];
+static uint64_t apple_impdef_regs[8][16][8];
 static unsigned apple_impdef_logged;
 
 static uint64_t apple_impdef_read(CPUARMState *env, const ARMCPRegInfo *ri)
 {
-    uint64_t v = apple_impdef_regs[ri->crm][ri->opc2];
+    uint64_t v = apple_impdef_regs[ri->opc1][ri->crm][ri->opc2];
 
-    if (apple_impdef_logged++ < 512) {
-        qemu_log_mask(LOG_UNIMP, "A7 impdef sysreg read  S3_0_C15_C%u_%u"
-                      " = 0x%" PRIx64 "\n", ri->crm, ri->opc2, v);
+    if (apple_impdef_logged++ < 2048) {
+        qemu_log_mask(LOG_UNIMP, "A7 impdef sysreg read  S3_%u_C15_C%u_%u"
+                      " = 0x%" PRIx64 "\n", ri->opc1, ri->crm, ri->opc2, v);
     }
     return v;
 }
@@ -359,26 +362,37 @@ static uint64_t apple_impdef_read(CPUARMState *env, const ARMCPRegInfo *ri)
 static void apple_impdef_write(CPUARMState *env, const ARMCPRegInfo *ri,
                                uint64_t value)
 {
-    if (apple_impdef_logged++ < 512) {
-        qemu_log_mask(LOG_UNIMP, "A7 impdef sysreg write S3_0_C15_C%u_%u"
-                      " = 0x%" PRIx64 "\n", ri->crm, ri->opc2, value);
+    if (apple_impdef_logged++ < 2048) {
+        qemu_log_mask(LOG_UNIMP, "A7 impdef sysreg write S3_%u_C15_C%u_%u"
+                      " = 0x%" PRIx64 "\n", ri->opc1, ri->crm, ri->opc2,
+                      value);
     }
-    apple_impdef_regs[ri->crm][ri->opc2] = value;
+    apple_impdef_regs[ri->opc1][ri->crm][ri->opc2] = value;
 }
 
 static void define_apple_impdef_cp_reginfo(ARMCPU *cpu)
 {
-    for (int crm = 0; crm < 16; crm++) {
-        for (int op2 = 0; op2 < 8; op2++) {
-            ARMCPRegInfo reg = {
-                .name = g_strdup_printf("APPLE_S3_0_C15_C%d_%d", crm, op2),
-                .state = ARM_CP_STATE_AA64,
-                .opc0 = 3, .opc1 = 0, .crn = 15, .crm = crm, .opc2 = op2,
-                .access = PL1_RW, .type = ARM_CP_NO_RAW,
-                .readfn = apple_impdef_read,
-                .writefn = apple_impdef_write,
-            };
-            define_one_arm_cp_reg(cpu, &reg);
+    for (int op1 = 0; op1 < 8; op1++) {
+        for (int crm = 0; crm < 16; crm++) {
+            for (int op2 = 0; op2 < 8; op2++) {
+                uint32_t key = ENCODE_AA64_CP_REG(3, op1, 15, crm, op2);
+                ARMCPRegInfo reg = {
+                    .name = g_strdup_printf("APPLE_S3_%d_C15_C%d_%d", op1, crm,
+                                            op2),
+                    .state = ARM_CP_STATE_AA64,
+                    .opc0 = 3, .opc1 = op1, .crn = 15, .crm = crm,
+                    .opc2 = op2,
+                    .access = PL1_RW,
+                    .type = ARM_CP_NO_RAW | ARM_CP_APPLE_ANY_EL1 |
+                            ARM_CP_OVERRIDE,   /* a real definition wins */
+                    .readfn = apple_impdef_read,
+                    .writefn = apple_impdef_write,
+                };
+
+                if (!get_arm_cp_reginfo(cpu->cp_regs, key)) {
+                    define_one_arm_cp_reg(cpu, &reg);
+                }
+            }
         }
     }
 }
