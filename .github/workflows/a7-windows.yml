@@ -70,21 +70,6 @@ jobs:
           unix2dos dist/run-a7.bat 2>/dev/null || sed -i 's/$/\r/' dist/run-a7.bat
           ls -la dist
 
-      - name: Upload the Windows build
-        uses: actions/upload-artifact@v4
-        with:
-          name: a7-windows-x64
-          path: dist/
-          if-no-files-found: error
-
-      - name: Keep the smoke log
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: a7-windows-smoke-log
-          path: a7-smoke.log
-          if-no-files-found: ignore
-
           
       - name: Checkout LightTouch firmwarekit
         uses: actions/checkout@v4
@@ -110,3 +95,22 @@ jobs:
         run: |
           mkdir -p dist
           cp LightTouch/target/x86_64-pc-windows-gnu/release/firmwarekit.exe dist/
+
+
+
+
+
+      - name: Upload the Windows build
+        uses: actions/upload-artifact@v4
+        with:
+          name: a7-windows-x64
+          path: dist/
+          if-no-files-found: error
+
+      - name: Keep the smoke log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: a7-windows-smoke-log
+          path: a7-smoke.log
+          if-no-files-found: ignore
