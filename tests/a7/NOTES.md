@@ -148,13 +148,18 @@ Facts established, each by running the real kernel and reading its own code:
     eret") is installed at VBAR_EL3. Returning 0 was accepted.
 26. Serial: uart0 is a Samsung UART at 0x20a0a0000, interrupt 140 (device
     tree); the engine's existing exynos4210 UART model works unchanged.
+27. The restore ramdisk of 14G60 (058-74940-063.dmg, 41,578,523 bytes) is an
+    IM4P of type "rdsk": 27 header bytes then one 41,578,496-byte OCTET STRING,
+    no key bag, no compression marker, payload begins with zeros (the first
+    sectors of a raw HFS+ volume). It is NOT encrypted, so it can be loaded as
+    is: -initrd 058-74940-063.dmg with boot-arg rd=md0. The loader refuses an
+    IM4P that carries a key bag, and adds a "RAMDisk" entry to
+    /chosen/memory-map (it renames the first MemoryMapReserved-N slot).
 
 ## Next for the kernel boot
 - It waits for a root device. Options, in order of effort:
-  a) a ramdisk: the restore ramdisk (058-74940-063.dmg, 41 MB, HFS+) via
-     boot-arg rd=md0 and a /chosen/memory-map "RAMDisk" entry; first check
-     whether it is encrypted (an IM4P with a KBAG would need keys we do not
-     have);
+  a) the restore ramdisk (058-74940-063.dmg, 41 MB, HFS+, unencrypted, see
+     27) via -initrd and rd=md0: implemented, untested with the real image;
   b) real storage: /ans (an IOP + RTKit-style protocol, firmware preloaded by
      iBoot and not in the IPSW) and an APFS root: large.
 - Watch for the Secure Enclave (/sep mailbox at 0x20d000000): the kernel will

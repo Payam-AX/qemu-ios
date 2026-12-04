@@ -594,6 +594,38 @@ static void a7_im4p_payload(const uint8_t *d, size_t n, const uint8_t **pl,
     }
 }
 
+/* Does an IM4P carry a key bag (an encrypted payload)? */
+static bool a7_im4p_encrypted(const uint8_t *d, size_t n)
+{
+    uint8_t tag;
+    size_t h, l;
+    const uint8_t *p, *end;
+    bool seen = false, payload = false;
+
+    if (n < 16 || d[0] != 0x30 || !a7_der_hdr(d, n, &tag, &h, &l)) {
+        return false;
+    }
+    p = d + h;
+    end = d + h + l;
+    while (p < end) {
+        size_t eh, el;
+
+        if (!a7_der_hdr(p, end - p, &tag, &eh, &el)) {
+            return false;
+        }
+        if (tag == 0x16 && el == 4 && !memcmp(p + eh, "IM4P", 4)) {
+            seen = true;
+        } else if (tag == 0x04 && seen) {
+            if (payload) {
+                return true;            /* a second OCTET STRING: the KBAG */
+            }
+            payload = true;
+        }
+        p += eh + el;
+    }
+    return false;
+}
+
 /* Apple's "complzss": 0x180-byte header (big-endian adler32, uncompressed and
  * compressed sizes), then classic LZSS (4096 window, 18 max, threshold 2). */
 static uint8_t *a7_lzss(const uint8_t *in, size_t in_len, size_t *out_len)
@@ -737,6 +769,74 @@ static uint8_t *a7_dt_clear_flags(uint8_t *p)
         p = a7_dt_clear_flags(p);
     }
     return p;
+}
+
+/* Find a node by path ("chosen/memory-map"); returns a pointer to its header. */
+static uint8_t *a7_dt_find_node(uint8_t *node, const char *path)
+{
+    uint32_t np = ldl_le_p(node), nc = ldl_le_p(node + 4);
+    uint8_t *p = node + 8;
+    size_t cl = strcspn(path, "/");
+
+    if (path[0] == '\0') {
+        return node;
+    }
+    while (np--) {
+        uint32_t len;
+
+        p += a7_dt_prop_name_len(p, &len);
+    }
+    while (nc--) {
+        uint8_t *kid = p, *q = kid + 8;
+        uint32_t knp = ldl_le_p(kid);
+        char name[33] = "";
+
+        while (knp--) {
+            uint32_t len;
+
+            if (!strncmp((char *)q, "name", 32)) {
+                strncpy(name, (char *)q + 36, 32);
+            }
+            q += a7_dt_prop_name_len(q, &len);
+        }
+        if (strlen(name) == cl && !strncmp(name, path, cl)) {
+            return a7_dt_find_node(kid, path[cl] ? path + cl + 1 : path + cl);
+        }
+        p = (uint8_t *)a7_dt_skip(kid);
+    }
+    return NULL;
+}
+
+/* Turn the first "MemoryMapReserved-N" placeholder of /chosen/memory-map into
+ * a named entry {base, size}, as iBoot does for RAMDisk, Kernel, etc. */
+static bool a7_dt_memory_map_add(uint8_t *root, const char *name, uint64_t base,
+                                 uint64_t size)
+{
+    uint8_t *mm = a7_dt_find_node(root, "chosen/memory-map");
+    uint32_t np;
+    uint8_t *p;
+
+    if (!mm) {
+        warn_report("iPhone-5s: device tree has no chosen/memory-map");
+        return false;
+    }
+    np = ldl_le_p(mm);
+    p = mm + 8;
+    while (np--) {
+        uint32_t len;
+        uint32_t step = a7_dt_prop_name_len(p, &len);
+
+        if (!strncmp((char *)p, "MemoryMapReserved-", 18) && len == 16) {
+            memset(p, 0, 32);
+            pstrcpy((char *)p, 32, name);
+            stq_le_p(p + 36, base);
+            stq_le_p(p + 44, size);
+            return true;
+        }
+        p += step;
+    }
+    warn_report("iPhone-5s: no free memory-map slot for %s", name);
+    return false;
 }
 
 /* Overwrite a property's value in place when the length matches. */
@@ -963,6 +1063,32 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
         rom_add_blob_fixed("a7.monitor", vec, A7_PAGE, s->monitor_pa);
     }
     top = s->monitor_pa + A7_PAGE;
+
+    if (machine->initrd_filename) {
+        uint8_t *rfile;
+        gsize rlen;
+        const uint8_t *rpl;
+        size_t rpl_len;
+        uint64_t rd_pa = top;
+
+        if (!g_file_get_contents(machine->initrd_filename, (char **)&rfile,
+                                 &rlen, &err)) {
+            error_report("iPhone-5s: %s", err->message);
+            exit(1);
+        }
+        if (a7_im4p_encrypted(rfile, rlen)) {
+            error_report("iPhone-5s: %s is an encrypted IM4P (it has a key "
+                         "bag); this emulator has no keys, so it cannot be "
+                         "used as a ramdisk", machine->initrd_filename);
+            exit(1);
+        }
+        a7_im4p_payload(rfile, rlen, &rpl, &rpl_len);
+        rom_add_blob_fixed("a7.ramdisk", rpl, rpl_len, rd_pa);
+        a7_dt_memory_map_add(dt, "RAMDisk", rd_pa, ROUND_UP(rpl_len, A7_PAGE));
+        top = ROUND_UP(rd_pa + rpl_len, A7_PAGE);
+        info_report("iPhone-5s: ramdisk %zu bytes at pa=0x%" PRIx64, rpl_len,
+                    rd_pa);
+    }
 
     /* boot_args (XNU pexpert/arm64/boot.h, revision 2 / version 2) */
     bootargs = g_malloc0(A7_PAGE);
