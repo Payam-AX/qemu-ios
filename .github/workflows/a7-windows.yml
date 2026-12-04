@@ -84,3 +84,29 @@ jobs:
           name: a7-windows-smoke-log
           path: a7-smoke.log
           if-no-files-found: ignore
+
+          
+      - name: Checkout LightTouch firmwarekit
+        uses: actions/checkout@v4
+        with:
+          repository: blake-lucas/LightTouch
+          path: LightTouch
+          fetch-depth: 1
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-gnu
+
+      - name: Build firmwarekit.exe
+        run: |
+          cd LightTouch
+          cargo build --release \
+            --target x86_64-pc-windows-gnu \
+            -p lighttouch-firmware \
+            --bin firmwarekit
+
+      - name: Copy firmwarekit
+        run: |
+          mkdir -p dist
+          cp LightTouch/target/x86_64-pc-windows-gnu/release/firmwarekit.exe dist/
