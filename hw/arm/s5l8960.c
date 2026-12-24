@@ -43,6 +43,7 @@
 #include "hw/arm/machines-qom.h"
 #include "system/address-spaces.h"
 #include "system/system.h"
+#include "ui/console.h"
 #include "target/arm/cpu.h"
 
 #define TYPE_S5L8960_MACHINE MACHINE_TYPE_NAME("iPhone-5s")
@@ -141,6 +142,9 @@ struct S5L8960State {
     bool platform_drivers;   /* experimental: let XNU start SoC drivers */
     MemoryRegion mcc_iomem;
     uint32_t mcc_request;
+    bool screen;             /* 640x1136 framebuffer for the kernel console */
+    uint64_t fb_pa;
+    QemuConsole *con;
     bool force_one_cpu;      /* temporary XNU patch, see a7_load_kernel */
     unsigned logged;
     /* repeat suppression: a polling loop must not fill the log */
@@ -843,6 +847,29 @@ static bool a7_dt_memory_map_add(uint8_t *root, const char *name, uint64_t base,
     return false;
 }
 
+#define A7_FB_WIDTH   640
+#define A7_FB_HEIGHT  1136
+#define A7_FB_STRIDE  (A7_FB_WIDTH * 4)
+
+/* Show the framebuffer named in boot_args; no display controller yet. */
+static void a7_fb_update(void *opaque)
+{
+    S5L8960State *s = opaque;
+    DisplaySurface *surface = qemu_console_surface(s->con);
+    uint8_t *ram = memory_region_get_ram_ptr(MACHINE(s)->ram);
+
+    if (!s->fb_pa) {
+        return;
+    }
+    for (int y = 0; y < A7_FB_HEIGHT; y++) {
+        memcpy(surface_data(surface) + y * surface_stride(surface),
+               ram + s->fb_pa - A7_RAM_BASE + y * A7_FB_STRIDE, A7_FB_STRIDE);
+    }
+    dpy_gfx_update(s->con, 0, 0, A7_FB_WIDTH, A7_FB_HEIGHT);
+}
+
+static const GraphicHwOps a7_fb_ops = { .gfx_update = a7_fb_update };
+
 /*
  * Memory-cache controller handshake. The driver writes the level it wants to
  * MCC + 0x830 bits [4:0], then polls + 0x834 until bits [9:5] and [25:21]
@@ -1219,6 +1246,17 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
     stq_le_p(bootargs + 16, A7_RAM_BASE);          /* physBase */
     stq_le_p(bootargs + 24, ram);                  /* memSize */
     stq_le_p(bootargs + 32, top);                  /* topOfKernelData */
+    if (s->screen) {
+        QEMU_BUILD_BUG_ON(A7_FB_STRIDE * A7_FB_HEIGHT > A7_VRAM_SIZE);
+        s->fb_pa = A7_RAM_BASE + ram;              /* the vram carve-out */
+        stq_le_p(bootargs + 40, s->fb_pa);         /* Video.v_baseAddr */
+        stq_le_p(bootargs + 48, 0);                /* v_display: 0 = text console */
+        stq_le_p(bootargs + 56, A7_FB_STRIDE);     /* v_rowBytes */
+        stq_le_p(bootargs + 64, A7_FB_WIDTH);      /* v_width */
+        stq_le_p(bootargs + 72, A7_FB_HEIGHT);     /* v_height */
+        stq_le_p(bootargs + 80, 32);               /* v_depth */
+        info_report("iPhone-5s: screen framebuffer at pa=0x%" PRIx64, s->fb_pa);
+    }
     /* Video at +40 (zero: no framebuffer yet), machineType at +88 */
     stq_le_p(bootargs + 96, A7_KERNEL_VIRT_BASE + (dt_pa - A7_RAM_BASE));
     stl_le_p(bootargs + 104, dtpl_len);            /* deviceTreeLength */
@@ -1290,6 +1328,10 @@ static void a7_init(MachineState *machine)
     s->anc_timer = timer_new_ns(QEMU_CLOCK_VIRTUAL, a7_anc_complete, s);
 
     memory_region_add_subregion(sysmem, A7_RAM_BASE, machine->ram);
+    if (s->screen) {
+        s->con = graphic_console_init(NULL, 0, &a7_fb_ops, s);
+        qemu_console_resize(s->con, A7_FB_WIDTH, A7_FB_HEIGHT);
+    }
 
     /* The SecureROM region must exist for rom_add_file_fixed to fill it. */
     memory_region_init_rom(&s->rom, NULL, "a7.securerom", A7_ROM_SIZE,
@@ -1406,6 +1448,16 @@ static void a7_set_platform_drivers(Object *obj, bool value, Error **errp)
     S5L8960_MACHINE(obj)->platform_drivers = value;
 }
 
+static bool a7_get_screen(Object *obj, Error **errp)
+{
+    return S5L8960_MACHINE(obj)->screen;
+}
+
+static void a7_set_screen(Object *obj, bool value, Error **errp)
+{
+    S5L8960_MACHINE(obj)->screen = value;
+}
+
 static void a7_class_init(ObjectClass *klass, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(klass);
@@ -1417,6 +1469,8 @@ static void a7_class_init(ObjectClass *klass, const void *data)
     mc->max_cpus = 2;
     mc->default_ram_size = A7_RAM_SIZE;
     mc->default_ram_id = "a7.dram";
+    object_class_property_add_bool(klass, "screen",
+                                   a7_get_screen, a7_set_screen);
     object_class_property_add_bool(klass, "platform-drivers",
                                    a7_get_platform_drivers,
                                    a7_set_platform_drivers);
