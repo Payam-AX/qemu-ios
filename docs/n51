@@ -1,0 +1,2 @@
+to run iphone 5s n51 on qemu arm64 get ios 10.3.3 ipsw then run:
+qemu-system-aarch64 -M iPhone-5s,force-one-cpu=on,platform-drivers=on -kernel kernelcache.release.iphone6 -dtb DeviceTree.n51ap.im4p -initrd 058-74940-063.dmg -append "-v serial=3 debug=0x14e cpus=1 rd=md0" -display none -monitor none -serial stdio -d unimp,guest_errors -D a7.log
