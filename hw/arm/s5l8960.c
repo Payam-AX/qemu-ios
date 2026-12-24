@@ -139,6 +139,8 @@ struct S5L8960State {
     uint32_t clk_regs[A7_CLK_SIZE / 4];
     char *bootrom;
     bool platform_drivers;   /* experimental: let XNU start SoC drivers */
+    MemoryRegion mcc_iomem;
+    uint32_t mcc_request;
     bool force_one_cpu;      /* temporary XNU patch, see a7_load_kernel */
     unsigned logged;
     /* repeat suppression: a polling loop must not fill the log */
@@ -841,6 +843,36 @@ static bool a7_dt_memory_map_add(uint8_t *root, const char *name, uint64_t base,
     return false;
 }
 
+/*
+ * Memory-cache controller handshake. The driver writes the level it wants to
+ * MCC + 0x830 bits [4:0], then polls + 0x834 until bits [9:5] and [25:21]
+ * match it ([4:0] is read back as the current level). Report every request as
+ * completed at once.
+ */
+static uint64_t a7_mcc_read(void *opaque, hwaddr addr, unsigned size)
+{
+    uint32_t request = *(uint32_t *)opaque;
+
+    uint32_t level = request & 0x1f;
+
+    return addr == 0 ? request : level | level << 5 | level << 21;
+}
+
+static void a7_mcc_write(void *opaque, hwaddr addr, uint64_t val,
+                         unsigned size)
+{
+    if (addr == 0) {
+        *(uint32_t *)opaque = val;
+    }
+}
+
+static const MemoryRegionOps a7_mcc_ops = {
+    .read = a7_mcc_read,
+    .write = a7_mcc_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 4 },
+};
+
 /* Overwrite a property's value in place when the length matches. */
 static bool a7_dt_set(uint8_t *root, const char *path, const char *prop,
                       const void *val, uint32_t want)
@@ -1209,6 +1241,11 @@ static void a7_init(MachineState *machine)
     memory_region_init_io(&s->unimplemented, OBJECT(s), &a7_unimp_ops, s,
                           "a7.unimplemented", A7_ADDR_SPACE);
     memory_region_add_subregion_overlap(sysmem, 0, &s->unimplemented, -1);
+
+    memory_region_init_io(&s->mcc_iomem, OBJECT(s), &a7_mcc_ops,
+                          &s->mcc_request, "a7.mcc", 8);
+    memory_region_add_subregion_overlap(sysmem, 0x200000830ULL,
+                                        &s->mcc_iomem, 1);
 
     memory_region_init_io(&s->clk, OBJECT(s), &a7_clk_ops, s, "a7.clk",
                           A7_CLK_SIZE);
