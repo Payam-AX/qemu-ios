@@ -1034,7 +1034,11 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
                     { 0xfffffff00735e854ULL, 0xf0ffe7e0, 0x52800015 },
                     { 0xfffffff00735e858ULL, 0x910df800, 0x14000026 },
                 };
-                for (int k = 0; k < ARRAY_SIZE(fix); k++) {
+                /* With platform drivers a CPU registers by itself, and
+                 * skipping the wait would publish 0 CPUs to userspace: only
+                 * the secure-root patches (from index 2) apply then. */
+                for (int k = s->platform_drivers ? 2 : 0;
+                     k < ARRAY_SIZE(fix); k++) {
                     uint64_t d = fix[k].va - vm;
                     if (fix[k].va >= vm && d + 4 <= fsz &&
                         ldl_le_p(kernel + off + d) == fix[k].old) {
