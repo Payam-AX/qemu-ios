@@ -138,6 +138,7 @@ struct S5L8960State {
     uint32_t ps_regs[A7_PS_SIZE / 4];
     uint32_t clk_regs[A7_CLK_SIZE / 4];
     char *bootrom;
+    bool platform_drivers;   /* experimental: let XNU start SoC drivers */
     bool force_one_cpu;      /* temporary XNU patch, see a7_load_kernel */
     unsigned logged;
     /* repeat suppression: a polling loop must not fill the log */
@@ -1034,6 +1035,41 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
         a7_dt_set_u32(dt, "chosen", "board-id", 0);
         a7_dt_set_u64(dt, "chosen", "unique-chip-id", 0x0123456789abcdefULL);
         a7_dt_set_u32(dt, "chosen", "debug-enabled", 1);
+        if (s->platform_drivers) {
+            /* Placeholder for the clock table iBoot would fill. */
+            uint8_t clk[384];
+
+            for (int k = 0; k < 96; k++) {
+                stl_le_p(clk + k * 4, 24000000);
+            }
+            a7_dt_set(dt, "arm-io", "clock-frequencies", clk, sizeof(clk));
+        }
+        if (s->platform_drivers) {
+            /* iBoot passes the NVRAM image here. All zeros makes XNU's
+             * partition walk loop for ever, so no platform nubs appear. */
+            uint8_t nv[0x2000] = { 0 };
+            const struct { uint8_t sig; const char *name; } part[] = {
+                { 0x70, "common" }, { 0x7f, "wwwwwwwwwwww" },
+            };
+
+            for (int k = 0; k < ARRAY_SIZE(part); k++) {
+                uint8_t *h = nv + k * 0x1000;
+                unsigned sum;
+
+                h[0] = part[k].sig;
+                stw_le_p(h + 2, 0x1000 / 16);
+                memcpy(h + 4, part[k].name, strlen(part[k].name));
+                sum = h[0];
+                for (int j = 2; j < 16; j++) {
+                    sum += h[j];
+                    sum = (sum & 0xff) + (sum >> 8);
+                }
+                h[1] = sum;
+            }
+            if (!a7_dt_set(dt, "chosen", "nvram-proxy-data", nv, sizeof(nv))) {
+                warn_report("iPhone-5s: could not fill nvram-proxy-data");
+            }
+        }
         a7_dt_set(dt, "chosen", "random-seed", seed, 64);
         {
             char fw[256] = "iBoot-1704.10";
@@ -1066,6 +1102,31 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
         }
     }
     a7_dt_clear_flags(dt);
+    if (s->platform_drivers) {
+        /* ApplePMGR panics on tables we cannot supply yet: spoil its
+         * "compatible" so that it never matches. */
+        static const char *const absent[] = { "arm-io/pmgr" };
+
+        for (int k = 0; k < ARRAY_SIZE(absent); k++) {
+            uint8_t *node = a7_dt_find_node(dt, absent[k]), *p;
+            uint32_t np;
+
+            if (!node) {
+                warn_report("iPhone-5s: no node %s", absent[k]);
+                continue;
+            }
+            np = ldl_le_p(node);
+            p = node + 8;
+            while (np--) {
+                uint32_t len, step = a7_dt_prop_name_len(p, &len);
+
+                if (!strncmp((char *)p, "compatible", 32) && len) {
+                    p[36] = 'x';
+                }
+                p += step;
+            }
+        }
+    }
     s->monitor_pa = ROUND_UP(dt_pa + dtpl_len, A7_PAGE);
     {
         /*
@@ -1294,6 +1355,16 @@ static void a7_set_force_one_cpu(Object *obj, bool value, Error **errp)
     S5L8960_MACHINE(obj)->force_one_cpu = value;
 }
 
+static bool a7_get_platform_drivers(Object *obj, Error **errp)
+{
+    return S5L8960_MACHINE(obj)->platform_drivers;
+}
+
+static void a7_set_platform_drivers(Object *obj, bool value, Error **errp)
+{
+    S5L8960_MACHINE(obj)->platform_drivers = value;
+}
+
 static void a7_class_init(ObjectClass *klass, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(klass);
@@ -1305,6 +1376,9 @@ static void a7_class_init(ObjectClass *klass, const void *data)
     mc->max_cpus = 2;
     mc->default_ram_size = A7_RAM_SIZE;
     mc->default_ram_id = "a7.dram";
+    object_class_property_add_bool(klass, "platform-drivers",
+                                   a7_get_platform_drivers,
+                                   a7_set_platform_drivers);
     object_class_property_add_bool(klass, "force-one-cpu",
                                    a7_get_force_one_cpu,
                                    a7_set_force_one_cpu);
