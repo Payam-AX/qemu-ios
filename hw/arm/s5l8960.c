@@ -138,6 +138,7 @@ struct S5L8960State {
     uint32_t ps_regs[A7_PS_SIZE / 4];
     uint32_t clk_regs[A7_CLK_SIZE / 4];
     char *bootrom;
+    bool force_one_cpu;      /* temporary XNU patch, see a7_load_kernel */
     unsigned logged;
     /* repeat suppression: a polling loop must not fill the log */
     uint64_t last_key;
@@ -990,6 +991,26 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
                 exit(1);
             }
             strncpy(name, (char *)lc + 8, 16);
+            /* TEMPORARY, opt-in: no CPU driver registers yet, so
+             * ml_get_max_cpus() would sleep for ever.  14G60 only. */
+            if (s->force_one_cpu) {
+                const struct { uint64_t va; uint32_t old, new; } fix[] = {
+                    { 0xfffffff00718a95cULL, 0x54000160, 0x1400000b },
+                    { 0xfffffff00718a998ULL, 0xb9400900, 0x52800020 }, /* return 1 */
+                    /* skip IOSecureBSDRoot: no IOPlatformExpert service */
+                    { 0xfffffff00735e854ULL, 0xf0ffe7e0, 0x52800015 },
+                    { 0xfffffff00735e858ULL, 0x910df800, 0x14000026 },
+                };
+                for (int k = 0; k < ARRAY_SIZE(fix); k++) {
+                    uint64_t d = fix[k].va - vm;
+                    if (fix[k].va >= vm && d + 4 <= fsz &&
+                        ldl_le_p(kernel + off + d) == fix[k].old) {
+                        stl_le_p(kernel + off + d, fix[k].new);
+                        info_report("iPhone-5s: forced-CPU patch at 0x%" PRIx64,
+                                    fix[k].va);
+                    }
+                }
+            }
             rom_add_blob_fixed(name, kernel + off, fsz,
                                A7_RAM_BASE + (vm - A7_KERNEL_VIRT_BASE));
         }
@@ -1045,7 +1066,6 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
         }
     }
     a7_dt_clear_flags(dt);
-    rom_add_blob_fixed("a7.devicetree", dt, dtpl_len, dt_pa);
     s->monitor_pa = ROUND_UP(dt_pa + dtpl_len, A7_PAGE);
     {
         /*
@@ -1090,6 +1110,10 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
                     rd_pa);
     }
 
+    /* Copy the tree only now: rom_add_blob_fixed() snapshots it, and the
+     * ramdisk code above still edits it. */
+    rom_add_blob_fixed("a7.devicetree", dt, dtpl_len, dt_pa);
+
     /* boot_args (XNU pexpert/arm64/boot.h, revision 2 / version 2) */
     bootargs = g_malloc0(A7_PAGE);
     stw_le_p(bootargs + 0, 2);                     /* Revision */
@@ -1101,7 +1125,7 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
     /* Video at +40 (zero: no framebuffer yet), machineType at +88 */
     stq_le_p(bootargs + 96, A7_KERNEL_VIRT_BASE + (dt_pa - A7_RAM_BASE));
     stl_le_p(bootargs + 104, dtpl_len);            /* deviceTreeLength */
-    pstrcpy((char *)bootargs + 112, 608,
+    pstrcpy((char *)bootargs + 108, 608,
             machine->kernel_cmdline ? machine->kernel_cmdline
                                     : "-v serial=3 debug=0x14e cpus=1");
     stq_le_p(bootargs + 720, 0);                   /* bootFlags */
@@ -1260,6 +1284,16 @@ static void a7_set_usb_tcp(Object *obj, const char *value, Error **errp)
     s->usb_tcp_addr = g_strdup(value);
 }
 
+static bool a7_get_force_one_cpu(Object *obj, Error **errp)
+{
+    return S5L8960_MACHINE(obj)->force_one_cpu;
+}
+
+static void a7_set_force_one_cpu(Object *obj, bool value, Error **errp)
+{
+    S5L8960_MACHINE(obj)->force_one_cpu = value;
+}
+
 static void a7_class_init(ObjectClass *klass, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(klass);
@@ -1271,6 +1305,11 @@ static void a7_class_init(ObjectClass *klass, const void *data)
     mc->max_cpus = 2;
     mc->default_ram_size = A7_RAM_SIZE;
     mc->default_ram_id = "a7.dram";
+    object_class_property_add_bool(klass, "force-one-cpu",
+                                   a7_get_force_one_cpu,
+                                   a7_set_force_one_cpu);
+    object_class_property_set_description(klass, "force-one-cpu",
+        "Temporary: patch the iOS 10.3.3 (14G60) kernel to assume one CPU");
     object_class_property_add_str(klass, "bootrom", a7_get_bootrom,
                                   a7_set_bootrom);
     object_class_property_add_str(klass, "usb-tcp-addr", a7_get_usb_tcp,
