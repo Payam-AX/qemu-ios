@@ -1106,6 +1106,17 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
                 stl_le_p(clk + k * 4, 24000000);
             }
             a7_dt_set(dt, "arm-io", "clock-frequencies", clk, sizeof(clk));
+            {
+                uint8_t vs0[8], vs1[64];
+                /* SOC domain: a small index, not a frequency */
+                stl_le_p(vs0, 1); stl_le_p(vs0 + 4, 900);
+                for (int k = 0; k < 8; k++) {
+                    stl_le_p(vs1 + k * 8, 300000000 + k * 142000000);
+                    stl_le_p(vs1 + k * 8 + 4, 800 + k * 30);
+                }
+                a7_dt_set(dt, "arm-io/pmgr", "voltage-states0", vs0, 8);
+                a7_dt_set(dt, "arm-io/pmgr", "voltage-states1", vs1, 64);
+            }
         }
         if (s->platform_drivers) {
             /* iBoot passes the NVRAM image here. All zeros makes XNU's
@@ -1166,9 +1177,9 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
     }
     a7_dt_clear_flags(dt);
     if (s->platform_drivers) {
-        /* ApplePMGR panics on tables we cannot supply yet: spoil its
-         * "compatible" so that it never matches. */
-        static const char *const absent[] = { "arm-io/pmgr" };
+        /* The I2C controllers are not modelled and their drivers panic on the
+         * first transfer: spoil every string IOKit could match on. */
+        static const char *const absent[] = { "arm-io/i2c0", "arm-io/i2c1" };
 
         for (int k = 0; k < ARRAY_SIZE(absent); k++) {
             uint8_t *node = a7_dt_find_node(dt, absent[k]), *p;
@@ -1183,8 +1194,10 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
             while (np--) {
                 uint32_t len, step = a7_dt_prop_name_len(p, &len);
 
-                if (!strncmp((char *)p, "compatible", 32) && len) {
-                    p[36] = 'x';
+                if ((!strncmp((char *)p, "compatible", 32) ||
+                     !strncmp((char *)p, "name", 32) ||
+                     !strncmp((char *)p, "device_type", 32)) && len) {
+                    memset(p + 36, 'x', len - 1); /* every entry */
                 }
                 p += step;
             }
