@@ -150,6 +150,9 @@ struct S5L8960State {
     uint32_t akf_regs[0x2000 / 4];
     uint64_t asp_base;       /* shared command area */
     uint64_t asp_slot[64];   /* each command slot */
+    char *nand_path;         /* backing file: {u64 block, 4096 bytes}... */
+    FILE *nand_file;
+    GHashTable *nand_map;    /* block number -> data offset in the file */
     uint64_t akf_out[64];    /* messages waiting for XNU */
     unsigned akf_head, akf_tail;
     bool force_one_cpu;      /* temporary XNU patch, see a7_load_kernel */
@@ -527,6 +530,78 @@ static void a7_akf_reply(S5L8960State *s, uint64_t msg)
 #define A7_ASP_ENDPOINT  5
 
 /*
+ * The NAND backing file only holds blocks that were written, as records of a
+ * little-endian block number followed by 4096 bytes. Others read as zero.
+ */
+static void a7_nand_open(S5L8960State *s)
+{
+    uint64_t lba;
+    off_t off = 0, end;
+
+    s->nand_map = g_hash_table_new_full(g_int64_hash, g_int64_equal,
+                                        g_free, g_free);
+    s->nand_file = fopen(s->nand_path, "r+b");
+    if (!s->nand_file) {
+        s->nand_file = fopen(s->nand_path, "w+b");
+    }
+    if (!s->nand_file) {
+        error_report("iPhone-5s: cannot open NAND file %s", s->nand_path);
+        exit(1);
+    }
+    fseeko(s->nand_file, 0, SEEK_END);
+    end = ftello(s->nand_file);
+    while (off + 8 + 4096 <= end && !fseeko(s->nand_file, off, SEEK_SET) &&
+           fread(&lba, 8, 1, s->nand_file) == 1) {
+        int64_t *key = g_new(int64_t, 1);
+        off_t *data = g_new(off_t, 1);
+
+        *key = le64_to_cpu(lba);
+        *data = off + 8;
+        g_hash_table_insert(s->nand_map, key, data);
+        off += 8 + 4096;
+    }
+    info_report("iPhone-5s: NAND file %s holds %u blocks", s->nand_path,
+                g_hash_table_size(s->nand_map));
+}
+
+static void a7_nand_block(S5L8960State *s, uint32_t lba, uint64_t pa,
+                          bool write)
+{
+    uint8_t buf[4096] = { 0 };
+    int64_t key = lba;
+    off_t *found = g_hash_table_lookup(s->nand_map, &key);
+
+    if (!write) {
+        if (found && (fseeko(s->nand_file, *found, SEEK_SET) ||
+                      fread(buf, sizeof(buf), 1, s->nand_file) != 1)) {
+            error_report("iPhone-5s: NAND read failed, block %u", lba);
+        }
+        address_space_write(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                            buf, sizeof(buf));
+        return;
+    }
+
+    address_space_read(&address_space_memory, pa, MEMTXATTRS_UNSPECIFIED,
+                       buf, sizeof(buf));
+    if (found) {
+        fseeko(s->nand_file, *found, SEEK_SET);
+    } else {
+        uint64_t le = cpu_to_le64(lba);
+        int64_t *k = g_new(int64_t, 1);
+
+        found = g_new(off_t, 1);
+        fseeko(s->nand_file, 0, SEEK_END);
+        fwrite(&le, 8, 1, s->nand_file);
+        *found = ftello(s->nand_file);
+        *k = key;
+        g_hash_table_insert(s->nand_map, k, found);
+    }
+    if (fwrite(buf, sizeof(buf), 1, s->nand_file) != 1) {
+        error_report("iPhone-5s: NAND write failed, block %u", lba);
+    }
+}
+
+/*
  * ASPStorage messages: type in [3:0]. For signals (from us, type 2) the
  * signal number is in [11:4] and its value starts at bit 12.
  */
@@ -567,6 +642,27 @@ static void a7_asp_receive(S5L8960State *s, uint64_t msg)
 
             address_space_write(&address_space_memory, s->asp_slot[tag] + 0x30,
                                 MEMTXATTRS_UNSPECIFIED, geo, sizeof(geo));
+        }
+        /* block read (0x10) or write (0x11): first block, count, pages */
+        if (s->nand_file &&
+            ((cmd[0] & 0xff) == 0x10 || (cmd[0] & 0xff) == 0x11)) {
+            bool write = (cmd[0] & 0xff) == 0x11;
+            uint32_t lba = le32_to_cpu(cmd[1]);
+            uint32_t count = MIN(le32_to_cpu(cmd[2]), 2048);
+
+            for (uint32_t k = 0; k < count; k++) {
+                uint32_t page;
+
+                address_space_read(&address_space_memory,
+                                   s->asp_slot[tag] + 0x30 + k * 4,
+                                   MEMTXATTRS_UNSPECIFIED, &page, 4);
+                a7_nand_block(s, lba + k, (uint64_t)le32_to_cpu(page) << 12,
+                              write);
+            }
+            if (write) {
+                fflush(s->nand_file);
+                info_report("nand write: block %u count %u", lba, count);
+            }
         }
         a7_akf_reply(s, ep | (tag << 4) | 2);   /* completed, status 0 */
     }
@@ -1452,6 +1548,9 @@ static void a7_init(MachineState *machine)
                           "a7.unimplemented", A7_ADDR_SPACE);
     memory_region_add_subregion_overlap(sysmem, 0, &s->unimplemented, -1);
 
+    if (s->ans && s->nand_path && *s->nand_path) {
+        a7_nand_open(s);
+    }
     if (s->ans) {
         memory_region_init_io(&s->akf_iomem, OBJECT(s), &a7_akf_ops, s,
                               "a7.akf", 0x2000);
@@ -1643,6 +1742,19 @@ static void a7_set_ans(Object *obj, bool value, Error **errp)
     S5L8960_MACHINE(obj)->ans = value;
 }
 
+static char *a7_get_nand(Object *obj, Error **errp)
+{
+    return g_strdup(S5L8960_MACHINE(obj)->nand_path);
+}
+
+static void a7_set_nand(Object *obj, const char *value, Error **errp)
+{
+    S5L8960State *s = S5L8960_MACHINE(obj);
+
+    g_free(s->nand_path);
+    s->nand_path = g_strdup(value);
+}
+
 static void a7_class_init(ObjectClass *klass, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(klass);
@@ -1654,6 +1766,7 @@ static void a7_class_init(ObjectClass *klass, const void *data)
     mc->max_cpus = 2;
     mc->default_ram_size = A7_RAM_SIZE;
     mc->default_ram_id = "a7.dram";
+    object_class_property_add_str(klass, "nand", a7_get_nand, a7_set_nand);
     object_class_property_add_bool(klass, "ans", a7_get_ans, a7_set_ans);
     object_class_property_add_bool(klass, "screen",
                                    a7_get_screen, a7_set_screen);
