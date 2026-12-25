@@ -145,6 +145,11 @@ struct S5L8960State {
     bool screen;             /* 640x1136 framebuffer for the kernel console */
     uint64_t fb_pa;
     QemuConsole *con;
+    bool ans;                /* experimental: fake NAND coprocessor */
+    MemoryRegion akf_iomem;
+    uint32_t akf_regs[0x2000 / 4];
+    uint64_t akf_out[64];    /* messages waiting for XNU */
+    unsigned akf_head, akf_tail;
     bool force_one_cpu;      /* temporary XNU patch, see a7_load_kernel */
     unsigned logged;
     /* repeat suppression: a polling loop must not fill the log */
@@ -493,6 +498,92 @@ static const MemoryRegionOps a7_anc_ops = {
  * the 64-bit word at +0x10. Here: always empty and never full, so the ROM
  * waits for a reply that never comes instead of spinning on zero words.
  */
+/*
+ * Fake ANS coprocessor: no firmware runs; answer RTBuddy's mailbox protocol.
+ * A message is 64 bits: endpoint in [63:56], management type in [55:52].
+ */
+#define A7_AKF_BASE      0x208040000ULL
+#define A7_AKF_RECV_IRQ  0x37          /* "replies waiting" */
+
+static void a7_akf_irq(S5L8960State *s)
+{
+    if (s->akf_head != s->akf_tail) {
+        a7_irq_raise(s, A7_AKF_RECV_IRQ);
+    } else {
+        s->level[A7_AKF_RECV_IRQ / 32] &= ~(1u << (A7_AKF_RECV_IRQ & 31));
+        a7_irq_update(s);
+    }
+}
+
+static void a7_akf_reply(S5L8960State *s, uint64_t msg)
+{
+    info_report("ans -> ios  %016" PRIx64, msg);
+    s->akf_out[s->akf_tail++ % 64] = msg;
+    a7_akf_irq(s);
+}
+
+static void a7_akf_receive(S5L8960State *s, uint64_t msg)
+{
+    unsigned ep = msg >> 56, type = (msg >> 52) & 0xf;
+
+    info_report("ios -> ans  %016" PRIx64, msg);
+    if (ep) {
+        return;                       /* service traffic: not handled yet */
+    }
+    if (type == 2) {                  /* hello ack: list the endpoints */
+        a7_akf_reply(s, (8ULL << 52) | 0x3);
+    } else if (type == 8) {           /* list accepted: we are powered on */
+        a7_akf_reply(s, (7ULL << 52) | 0x20);
+    } else if (type == 3) {           /* ping */
+        a7_akf_reply(s, (4ULL << 52) | (msg & 0xfffffffffffffULL));
+    } else if (type == 6) {           /* power state request */
+        a7_akf_reply(s, (7ULL << 52) | (msg & 0xfffffffffffffULL));
+    }
+}
+
+static uint64_t a7_akf_read(void *opaque, hwaddr off, unsigned size)
+{
+    S5L8960State *s = opaque;
+    uint64_t v = s->akf_regs[off / 4];
+
+    if (off == 0x1008) {              /* to the coprocessor: always empty */
+        v = (v & ~(1u << 16)) | (1u << 17);
+    } else if (off == 0x1020) {
+        v = (v & 1) | (s->akf_head == s->akf_tail ? 1u << 17 : 0);
+    } else if (off == 0x1038) {
+        v = 0;
+        if (s->akf_head != s->akf_tail) {
+            v = s->akf_out[s->akf_head++ % 64];
+            a7_akf_irq(s);
+        }
+    }
+    return v;
+}
+
+static void a7_akf_write(void *opaque, hwaddr off, uint64_t value,
+                         unsigned size)
+{
+    S5L8960State *s = opaque;
+    bool was_running = s->akf_regs[0x28 / 4] & 0x10;
+
+    if (off == 0x1010) {
+        a7_akf_receive(s, value);
+        return;
+    }
+    s->akf_regs[off / 4] = value;
+    if (off == 0x28 && (value & 0x10) && !was_running) {
+        a7_akf_reply(s, (1ULL << 52) | (10 << 16) | 10);   /* hello, v10 */
+    }
+}
+
+static const MemoryRegionOps a7_akf_ops = {
+    .read = a7_akf_read,
+    .write = a7_akf_write,
+    .endianness = DEVICE_LITTLE_ENDIAN,
+    .valid = { .min_access_size = 4, .max_access_size = 8 },
+    .impl = { .min_access_size = 4, .max_access_size = 8 },
+};
+
 static uint64_t a7_mbox_read(void *opaque, hwaddr off, unsigned size)
 {
     S5L8960State *s = opaque;
@@ -1106,6 +1197,15 @@ static void a7_load_kernel(S5L8960State *s, MachineState *machine)
                 stl_le_p(clk + k * 4, 24000000);
             }
             a7_dt_set(dt, "arm-io", "clock-frequencies", clk, sizeof(clk));
+            if (s->ans) {
+                /* iBoot reports where it preloaded the ANS firmware. */
+                uint8_t base[8], len[8];
+
+                stq_le_p(base, 0x83c000000ULL);
+                stq_le_p(len, 0x200000);
+                a7_dt_set(dt, "arm-io/ans/iop-ans-nub", "region-base", base, 8);
+                a7_dt_set(dt, "arm-io/ans/iop-ans-nub", "region-size", len, 8);
+            }
             {
                 uint8_t vs0[8], vs1[64];
                 /* SOC domain: a small index, not a frequency */
@@ -1297,6 +1397,13 @@ static void a7_init(MachineState *machine)
                           "a7.unimplemented", A7_ADDR_SPACE);
     memory_region_add_subregion_overlap(sysmem, 0, &s->unimplemented, -1);
 
+    if (s->ans) {
+        memory_region_init_io(&s->akf_iomem, OBJECT(s), &a7_akf_ops, s,
+                              "a7.akf", 0x2000);
+        memory_region_add_subregion_overlap(sysmem, A7_AKF_BASE,
+                                            &s->akf_iomem, 1);
+    }
+
     memory_region_init_io(&s->mcc_iomem, OBJECT(s), &a7_mcc_ops,
                           &s->mcc_request, "a7.mcc", 8);
     memory_region_add_subregion_overlap(sysmem, 0x200000830ULL,
@@ -1471,6 +1578,16 @@ static void a7_set_screen(Object *obj, bool value, Error **errp)
     S5L8960_MACHINE(obj)->screen = value;
 }
 
+static bool a7_get_ans(Object *obj, Error **errp)
+{
+    return S5L8960_MACHINE(obj)->ans;
+}
+
+static void a7_set_ans(Object *obj, bool value, Error **errp)
+{
+    S5L8960_MACHINE(obj)->ans = value;
+}
+
 static void a7_class_init(ObjectClass *klass, const void *data)
 {
     MachineClass *mc = MACHINE_CLASS(klass);
@@ -1482,6 +1599,7 @@ static void a7_class_init(ObjectClass *klass, const void *data)
     mc->max_cpus = 2;
     mc->default_ram_size = A7_RAM_SIZE;
     mc->default_ram_id = "a7.dram";
+    object_class_property_add_bool(klass, "ans", a7_get_ans, a7_set_ans);
     object_class_property_add_bool(klass, "screen",
                                    a7_get_screen, a7_set_screen);
     object_class_property_add_bool(klass, "platform-drivers",
