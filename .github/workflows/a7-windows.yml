@@ -56,6 +56,10 @@ jobs:
           mkdir -p dist
           cp build/qemu-system-aarch64.exe dist/
           ldd dist/qemu-system-aarch64.exe | awk '/mingw64/ {print $3}' | sort -u | xargs -I{} cp "{}" dist/
+          # MSYS2 SDL2 is sdl2-compat: it loads SDL3.dll at run time, which ldd
+          # does not list. Copy it, and whatever it needs, explicitly.
+          cp /mingw64/bin/SDL3.dll dist/
+          ldd dist/SDL3.dll | awk '/mingw64/ {print $3}' | sort -u | xargs -r -I{} cp "{}" dist/
           cp tests/a7/a7-test-rom.bin dist/
           cat > dist/run-a7.bat <<'BAT'
           @echo off
