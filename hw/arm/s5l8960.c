@@ -555,6 +555,19 @@ static void a7_asp_receive(S5L8960State *s, uint64_t msg)
                     "%08x %08x %08x %08x", tag, cmd[0], cmd[1], cmd[2], cmd[3],
                     cmd[4], cmd[5], cmd[6], cmd[7], cmd[8], cmd[9], cmd[10],
                     cmd[11]);
+        if ((cmd[0] & 0xff) == 0x00) {          /* NAND geometry */
+            uint32_t geo[6] = {
+                cpu_to_le32(3906250),           /* blocks: 16 GB */
+                cpu_to_le32(4096),              /* bytes per block */
+                cpu_to_le32(16),                /* preferred blocks per I/O */
+                cpu_to_le32(1),                 /* LBA formatted */
+                cpu_to_le32(1),                 /* utility formatted */
+                0,                              /* no load pending */
+            };
+
+            address_space_write(&address_space_memory, s->asp_slot[tag] + 0x30,
+                                MEMTXATTRS_UNSPECIFIED, geo, sizeof(geo));
+        }
         a7_akf_reply(s, ep | (tag << 4) | 2);   /* completed, status 0 */
     }
 }
