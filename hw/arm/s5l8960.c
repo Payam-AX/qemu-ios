@@ -531,7 +531,8 @@ static void a7_akf_receive(S5L8960State *s, uint64_t msg)
         return;                       /* service traffic: not handled yet */
     }
     if (type == 2) {                  /* hello ack: list the endpoints */
-        a7_akf_reply(s, (8ULL << 52) | 0x3);
+        /* management (0), crash log (1) and endpoint 5, "ANSEndpoint1" */
+        a7_akf_reply(s, (8ULL << 52) | (1ULL << 5) | 0x3);
     } else if (type == 8) {           /* list accepted: we are powered on */
         a7_akf_reply(s, (7ULL << 52) | 0x20);
     } else if (type == 3) {           /* ping */
