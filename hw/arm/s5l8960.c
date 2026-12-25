@@ -148,6 +148,8 @@ struct S5L8960State {
     bool ans;                /* experimental: fake NAND coprocessor */
     MemoryRegion akf_iomem;
     uint32_t akf_regs[0x2000 / 4];
+    uint64_t asp_base;       /* shared command area */
+    uint64_t asp_slot[64];   /* each command slot */
     uint64_t akf_out[64];    /* messages waiting for XNU */
     unsigned akf_head, akf_tail;
     bool force_one_cpu;      /* temporary XNU patch, see a7_load_kernel */
@@ -522,13 +524,52 @@ static void a7_akf_reply(S5L8960State *s, uint64_t msg)
     a7_akf_irq(s);
 }
 
+#define A7_ASP_ENDPOINT  5
+
+/*
+ * ASPStorage messages: type in [3:0]. For signals (from us, type 2) the
+ * signal number is in [11:4] and its value starts at bit 12.
+ */
+static void a7_asp_receive(S5L8960State *s, uint64_t msg)
+{
+    uint64_t ep = (uint64_t)A7_ASP_ENDPOINT << 56;
+
+    if ((msg & 0xfff) == 0xfe3) {       /* protocol version request */
+        a7_akf_reply(s, ep | (10 << 12) | (0xfe << 4) | 2);
+    } else if ((msg & 0xf) == 0) {      /* command area address */
+        s->asp_base = msg >> 16;
+        a7_akf_reply(s, ep | (0xfd << 4) | 2);
+    } else if ((msg & 0xf) == 1) {      /* slot setup: remember its address */
+        unsigned tag = (msg >> 4) & 0xff;
+
+        if (tag < 64) {
+            s->asp_slot[tag] = s->asp_base + ((msg >> 12) & 0xfff) * 0x40;
+        }
+    } else if ((msg & 0xf) == 3 && ((msg >> 4) & 0xff) < 64) {
+        unsigned tag = (msg >> 4) & 0xff;
+        uint32_t cmd[16] = { 0 };
+
+        address_space_read(&address_space_memory, s->asp_slot[tag],
+                           MEMTXATTRS_UNSPECIFIED, cmd, sizeof(cmd));
+        info_report("asp cmd tag %u: %08x %08x %08x %08x %08x %08x %08x %08x "
+                    "%08x %08x %08x %08x", tag, cmd[0], cmd[1], cmd[2], cmd[3],
+                    cmd[4], cmd[5], cmd[6], cmd[7], cmd[8], cmd[9], cmd[10],
+                    cmd[11]);
+        a7_akf_reply(s, ep | (tag << 4) | 2);   /* completed, status 0 */
+    }
+}
+
 static void a7_akf_receive(S5L8960State *s, uint64_t msg)
 {
     unsigned ep = msg >> 56, type = (msg >> 52) & 0xf;
 
     info_report("ios -> ans  %016" PRIx64, msg);
+    if (ep == A7_ASP_ENDPOINT) {
+        a7_asp_receive(s, msg & 0xffffffffffffffULL);
+        return;
+    }
     if (ep) {
-        return;                       /* service traffic: not handled yet */
+        return;                       /* other services: not handled */
     }
     if (type == 2) {                  /* hello ack: list the endpoints */
         /* management (0), crash log (1) and endpoint 5, "ANSEndpoint1" */
